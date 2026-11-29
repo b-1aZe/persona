@@ -56,10 +56,12 @@ type todoBoardStatusGroup struct {
 }
 
 type todoBoardEntry struct {
-	TodoID           string   `json:"todo_id"`
-	FoldedChildIDs   []string `json:"folded_child_ids,omitempty"`
-	SurfacedChildIDs []string `json:"surfaced_child_ids,omitempty"`
-	FoldedCount      int      `json:"folded_count,omitempty"`
+	TodoID           string            `json:"todo_id"`
+	FoldedChildIDs   []string          `json:"folded_child_ids,omitempty"`
+	SurfacedChildIDs []string          `json:"surfaced_child_ids,omitempty"`
+	FoldedCount      int               `json:"folded_count,omitempty"`
+	ChildSummary     *todoChildSummary `json:"child_summary,omitempty"`
+	ParentTitle      string            `json:"parent_title,omitempty"`
 }
 
 type todoBoardDirectionGroup struct {
@@ -79,15 +81,17 @@ type todoBoardDirectionCounts struct {
 }
 
 type todoBoardSidebarNode struct {
-	TodoID           string   `json:"todo_id"`
-	Section          string   `json:"section"`
-	ItemType         string   `json:"item_type"`
-	DirectionID      string   `json:"direction_id,omitempty"`
-	ChildIDs         []string `json:"child_ids,omitempty"`
-	SurfacedChildIDs []string `json:"surfaced_child_ids,omitempty"`
-	FoldedCount      int      `json:"folded_count"`
-	NeedsYouCount    int      `json:"needs_you_count"`
-	ActiveCount      int      `json:"active_count"`
+	TodoID           string            `json:"todo_id"`
+	Section          string            `json:"section"`
+	ItemType         string            `json:"item_type"`
+	DirectionID      string            `json:"direction_id,omitempty"`
+	ChildIDs         []string          `json:"child_ids,omitempty"`
+	SurfacedChildIDs []string          `json:"surfaced_child_ids,omitempty"`
+	FoldedCount      int               `json:"folded_count"`
+	NeedsYouCount    int               `json:"needs_you_count"`
+	ActiveCount      int               `json:"active_count"`
+	ChildSummary     *todoChildSummary `json:"child_summary,omitempty"`
+	ParentTitle      string            `json:"parent_title,omitempty"`
 }
 
 type todoBoardCounts struct {
@@ -208,7 +212,9 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 			continue
 		}
 		entry := todoBoardEntry{
-			TodoID: id,
+			TodoID:       id,
+			ChildSummary: m.item.ChildSummary,
+			ParentTitle:  m.item.ParentTitle,
 		}
 		if fc := foldedChildren[id]; len(fc) > 0 {
 			entry.FoldedChildIDs = fc
@@ -333,6 +339,8 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 			FoldedCount:   len(fc),
 			NeedsYouCount: needsYouCount,
 			ActiveCount:   activeCount,
+			ChildSummary:  m.item.ChildSummary,
+			ParentTitle:   m.item.ParentTitle,
 		}
 		if len(fc) > 0 {
 			node.ChildIDs = fc
@@ -467,7 +475,7 @@ func (tb *treeBuild) resolveDirectDirectionID(t listedTodo, directions map[strin
 	if dirID := strings.TrimSpace(t.DirectionID); dirID != "" {
 		return dirID
 	}
-	if len(directions) == 0 {
+	if t.directionStored || len(directions) == 0 {
 		return ""
 	}
 	if sup := strings.TrimSpace(tb.taskOwner(t.Todo)); sup != "" {
@@ -483,8 +491,8 @@ func (tb *treeBuild) resolveDirectDirectionID(t listedTodo, directions map[strin
 	return ""
 }
 
-// resolveEffectiveDirections computes the server-authoritative effective direction_id for every
-// to-do in items with strict precedence and cycle-safe part_of inheritance:
+// resolveEffectiveDirections uses persisted ownership. The older attribution rules below apply
+// only to rows created before direction was explicitly stored:
 //  1. Explicit direction_id (trimmed; never overridden).
 //  2. The supervisor's direction (when present in directions).
 //  3. origin (when present in directions).
@@ -493,6 +501,13 @@ func (tb *treeBuild) resolveDirectDirectionID(t listedTodo, directions map[strin
 //     agree on one single direction in directions, inherit it for the parent and propagate to any
 //     undirected siblings under that parent.
 func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions map[string]string) map[string]string {
+	if !slices.ContainsFunc(items, func(t listedTodo) bool { return !t.directionStored && t.DirectionID == "" }) {
+		resolved := make(map[string]string, len(items))
+		for _, t := range items {
+			resolved[t.ID] = t.DirectionID
+		}
+		return resolved
+	}
 	byID := make(map[string]listedTodo, len(items))
 	direct := make(map[string]string, len(items))
 	orderedIDs := make([]string, 0, len(items))
@@ -524,7 +539,7 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 	// Pass 2: cycle-safe ancestor chain inheritance from direct directions.
 	resolved := make(map[string]string, len(orderedIDs))
 	for _, id := range orderedIDs {
-		if d := direct[id]; d != "" {
+		if d := direct[id]; d != "" || byID[id].directionStored {
 			resolved[id] = d
 			continue
 		}
@@ -548,7 +563,7 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 	if len(directions) > 0 {
 		umbrella := make(map[string]string)
 		for _, id := range orderedIDs {
-			if resolved[id] != "" || len(children[id]) == 0 {
+			if resolved[id] != "" || byID[id].directionStored || len(children[id]) == 0 {
 				continue
 			}
 			visited := map[string]bool{id: true}
@@ -586,7 +601,7 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 			}
 			// Pass 4: propagate newly resolved umbrella parent directions to undirected descendants.
 			for _, id := range orderedIDs {
-				if resolved[id] != "" {
+				if resolved[id] != "" || byID[id].directionStored {
 					continue
 				}
 				visited := map[string]bool{id: true}

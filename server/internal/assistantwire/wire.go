@@ -101,7 +101,7 @@ type Placement struct {
 	Launcher string `json:"launcher,omitempty"`
 	// Machines are the machines the hub has: a machine the assistant saved that is none of them is not used.
 	Machines []string `json:"machines,omitempty"`
-	// WorkMachines are configured work computers, including aliases; none may host the assistant.
+	// WorkMachines is retired; kept only for wire compatibility with older hubs and ignored.
 	WorkMachines []string `json:"work_machines,omitempty"`
 	// Standby: this hub is a member of a mesh group, whose center runs the scheduled tasks (docs/server/mesh.md).
 	Standby        bool `json:"standby,omitempty"`
@@ -231,6 +231,9 @@ const (
 	// ConnectorsLarkReply: connectorwire.LarkReplyWatch -> connectorwire.LarkReplyObservation. A narrow read of an
 	// explicitly bound Lark topic, through the configured built-in reader; it never sends or changes read state.
 	ConnectorsLarkReply = "connectors.lark_reply"
+	// ConnectorsLarkTopic: connectorwire.LarkTopicWatch -> connectorwire.LarkTopicObservation.
+	// The same configured read-only source, for human activity in an existing task-topic binding.
+	ConnectorsLarkTopic = "connectors.lark_topic"
 
 	// AppInteractions is the hub's interaction queue (InteractionsGet, InteractionsAnswer).
 	AppInteractions = "interactions"

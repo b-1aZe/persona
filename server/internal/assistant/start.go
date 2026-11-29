@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Starting the assistant's conversations (docs/assistant/assistant.md "Process", "New main chat"): its directory on the machine is
@@ -55,11 +56,29 @@ const mainTitle = "Persona"
 
 var errRenameMain = i18n.Err("assistant-start.rename_main")
 
-var errWorkAssistant = i18n.Err("assistant-start.work_machine")
-
 // claudeMD is the assistant directory's CLAUDE.md (prompts/assistant/claude_md.md) for its machine here. Its machine
 // list identifies the local computer and the computers available for Agent work. The ssh_host aliases are only
 // meaningful from the hub machine.
+func isPhoneSystemOpTool(name string) bool {
+	for _, prefix := range []string{
+		"phone_contacts_",
+		"phone_messages_",
+		"phone_call_",
+		"phone_maps_",
+		"phone_media_",
+		"phone_alarm_",
+		"phone_alarms_",
+		"phone_timer_",
+		"phone_shortcuts_",
+		"phone_home_",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) claudeMD(ctx context.Context, here string, larkCLI bool) string {
 	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx)))
 }
@@ -73,6 +92,12 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		if strings.HasPrefix(tool.Name, "phone_") && !strings.HasPrefix(tool.Name, "phone_write_queue_") &&
 			!strings.HasPrefix(tool.Name, "phone_calendar_") {
 			d.PhoneTools = true
+		}
+		if tool.Name == "phone_reminders_create" {
+			d.PhoneLocationReminders = true
+		}
+		if isPhoneSystemOpTool(tool.Name) {
+			d.PhoneSystemOps = true
 		}
 		if tool.Name == "phone_calendar_events" {
 			d.PhoneCalendar = true
@@ -135,9 +160,6 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	key := machine + "\x00" + dir
 	s.prepareLocks.acquire(key)
 	defer s.prepareLocks.release(key)
-	if s.isWorkMachine(machine) {
-		return "", false, errWorkAssistant
-	}
 	if tmpl == trackTemplateSpace && !s.trackSpaceNode(machine) {
 		// An older node would write the instructions without the track's SPACE.md and folders.
 		return "", false, i18n.Err("assistant-health.node_no_track_spaces", i18n.Args{"machine": s.machineName(machine)})
@@ -326,7 +348,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 		return // a mesh member: the center's assistant is the one in use (docs/mesh.md)
 	}
 	machine := s.settings(ctx).MachineID
-	if machine == "" || s.isWorkMachine(machine) {
+	if machine == "" {
 		return
 	}
 	d, ok := s.device(ctx, machine)
@@ -645,9 +667,6 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 			return proto.Session{}, s.missingAssistantMachine(ctx)
 		}
 	}
-	if s.isWorkMachine(machine) {
-		return proto.Session{}, errWorkAssistant
-	}
 	// MCP discovery and the first assistant.context can arrive before assistant.send returns its session ID.
 	// Keep the manager's authorization and in-flight start space until origin and space are recorded.
 	finishStart := s.beginAssistantStartSpace(machine, p.Space, p.NewSessionID)
@@ -680,6 +699,14 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 			}
 		}()
 	}
+	if p.NewSessionID != "" {
+		s.setConversationOriginDevice(p.NewSessionID, string(p.OriginDeviceID))
+		defer func() {
+			if sess.SessionID != p.NewSessionID {
+				s.clearConversationOriginDevice(p.NewSessionID)
+			}
+		}()
+	}
 	sess, err = s.startOn(ctx, machine, p, main)
 	if errors.Is(err, ErrNoDevice) && p.MachineID == "" {
 		return proto.Session{}, s.missingAssistantMachine(ctx)
@@ -694,6 +721,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	s.originSet(ctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
 	// Its space, for when no computer lists it (conversation_space.go).
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: p.Space}})
+	s.setConversationOriginDevice(sess.SessionID, string(p.OriginDeviceID))
 	return sess, nil
 }
 
@@ -802,6 +830,10 @@ func (s *Service) saveHandoff(ctx context.Context, h mainHandoff) error {
 func (s *Service) startMain(ctx context.Context, p StartParams) (proto.Session, error) {
 	s.main.mu.Lock()
 	defer s.main.mu.Unlock()
+	return s.startMainLocked(ctx, p)
+}
+
+func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Session, error) {
 	handoff, err := s.readHandoff(ctx)
 	if err != nil {
 		return proto.Session{}, err // an unreadable carried choice is not permission to fall back
@@ -1221,12 +1253,17 @@ func (s *Service) startRoutes() {
 		if in.Guest == nil && in.Via != "handoff" {
 			in.Prompt, own = s.fillWorkspaces(ctx, in.Prompt) // as SendParams does for the next messages
 		}
+		originDevice := ""
+		if in.Guest == nil && r.Header.Get(RoleHeader) != roleExtension {
+			originDevice = sanitizeOriginDeviceID(r.Header.Get(assistantwire.DeviceIDHeader))
+		}
 		// The main conversation is the assistant's, on its machine.
 		ctx, note := withLauncherNote(ctx)
 		sess, err := s.Start(ctx, StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Model: in.Model, PermissionMode: in.PermissionMode,
 			Effort: in.Effort, ServiceTier: in.ServiceTier, Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref,
 			OpenedBy: requestOpener(r), GuestTools: guestTools,
-			Human: own && in.Via == "" && (assistantwire.HumanStartOf(r.Context()) || assistantwire.ReplyInputOf(r.Context()))})
+			Human:          own && in.Via == "" && (assistantwire.HumanStartOf(r.Context()) || assistantwire.ReplyInputOf(r.Context())),
+			OriginDeviceID: wireids.DeviceID(originDevice)})
 		var refused *pickError
 		switch {
 		case errors.As(err, &refused):
@@ -1416,6 +1453,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 			return map[string]any{ownerApprovalHandledParam: approvalTarget}, nil
 		}
 	}
+	if err == nil && said {
+		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
+	}
 	if err == nil && said && owner {
 		if err := s.releasePushes(ctx, p.SessionID); err != nil {
 			return nil, err
@@ -1506,7 +1546,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	if s.isGuest(ctx, p.MachineID, p.SessionID) {
 		// A guest conversation keeps what it started on: no launcher, model or mode picked for a message (the node
 		// refuses a change too, node/assistant_guest.go).
-		for _, k := range []string{"launcher", "model", "effort", "model_fingerprint", "permission_mode"} {
+		for _, k := range []string{"launcher", "model", "effort", "model_fingerprint", "proc_fingerprint", "permission_mode"} {
 			delete(params, k)
 		}
 		return params, own, nil

@@ -125,6 +125,7 @@ The parts (the hub, the managers, the node on each computer, extensions) talk on
 | `aiwire` | A model setting (`aiwire.Config`) |
 | `dialogwire` | A terminal dialog read off a screen, as the node and the apps see it |
 | `repositorywire` | A task's requested refs, repository layouts and the preparation snapshot a manager hands to a node, with the alias and ref rules both apply; `assistant/repository` aliases them |
+| `noderunner/runnerproto` | Local `runner_v1` handshake, output/control frames, runtime metadata and the reserved off-by-default runner configuration; no business state (`docs/operations/node-update.md` "Internal runner foundation") |
 | `nodeproto` | The node protocol handshake: the protocol version and capability names a node announces (`docs/protocol/protocol.md` "Node handshake") |
 | `proto`, `rpc`, `relayproto` | The client API and node protocol types, the JSON-RPC framing, the push relay |
 | `githubwire` | What the extension manager and the GitHub connector module pass (manager.json's `github` section, the token source, the CI-check snapshot the assistant reads) and the `Connector` the manager drives (`docs/architecture/core-and-modules.md` "Provider seams") |
@@ -564,11 +565,14 @@ of its core's.
 
 What the rule does not read is a review's to check, and the adapter's signature still names the domain value it starts
 from: `io.Writer` and `http.ResponseWriter`, which an answer is written to (`sinks` in
-`server/internal/archguard/domainrules/outside.go`); a contract of another module (`sdk/go/wire`, outside the server's
-tree), whose types pass as data; and, inside a contract's, `db`'s or `prompts`' type, a field or element of type `any`
-or `interface{}`, or of a type from a package that is none of these, read as data (`time.Time`) unless `knownInterfaces`
-in `server/internal/archguard/domainrules/core.go` lists it (`io.Reader`), in which case it is refused. #15088 tracks
-reading them.
+`server/internal/archguard/domainrules/outside.go`); a contract of another module that `server/go.mod` does not replace
+locally (contracts in locally replaced modules such as `sdk/go/wire` are resolved through `server/go.mod`'s `replace`
+directives and read like in-tree contracts); and, inside a contract's, `db`'s or `prompts`' type, a field or element of
+type `any` or `interface{}`, or of a type from an external package outside the tree and local `replace` directives, read
+as data (`time.Time`) unless `knownInterfaces` in `server/internal/archguard/domainrules/core.go` lists it by full
+import path (`io.Reader`, `io/fs.FS`, `net/http.RoundTripper`, …; `TestContractExternalInterfacesListed` pins that every
+external interface named by a real contract, `db` or `prompts` type is listed there), in which case it is refused (types
+from other in-tree or locally replaced packages are read like contracts). #15088 tracks reading the remaining ones.
 
 ```go
 // FromWire is the session a wire reference names.
@@ -612,7 +616,10 @@ Contexts meet in the application.
 
 Where application modules meet, the seam is an `application seam` package: it exports no field or variable and takes
 no `any`, `interface{}` or map of them, so a wrong port is a compile error, never a nil branch at run time. Hooks
-receive domain values. An exported method on an exported seam struct keeps its receiver's fields private.
+receive domain values. Exported seam structs (and non-alias defined types over local structs) also follow
+`core-field-name` and `core-distinct-shape`: a one-field struct names its field for the type (`ModuleName{moduleName}`
+or `ModuleID{module}`) and no two exported structs share a field list, so callers cannot convert one seam value into
+another across packages. An exported method on an exported seam struct keeps its receiver's fields private.
 For example, a loop name can answer whether it matches a name, and a registry can run its loops. Returning
 the name's text or the registry's loop list lets another module read that state directly.
 The check follows local type definitions and receiver aliases. When build variants declare the same type,
@@ -739,8 +746,8 @@ stated above; #15088 lists the ones known.
 | `core-tag` | no struct tags in a core or the kit | the package |
 | `core-bare-type` | no exported type over a basic, slice, map, array, func or chan type | the package |
 | `core-alias` | no exported alias | the package |
-| `core-field-name` | a one-field struct's field is named for its type | the package |
-| `core-distinct-shape` | no two exported structs of a package share a field list | the package |
+| `core-field-name` | in a core or seam, an exported one-field struct's field is named for its type | the package |
+| `core-distinct-shape` | in a core or seam, no two exported structs (including non-alias defined types over a local struct) share a field list | the package |
 | `core-primitive-field` | a struct with more than one field holds no primitive, a kit type's argument, a name of the package's own and a computing standard-library named primitive type (`sort.StringSlice`, `strings.Builder`, `bytes.Buffer`, …) included | the package |
 | `core-primitive-signature` | primitives, a kit type's argument, a name of the package's own and a computing standard-library named primitive type included, only as `ParseX` parameters, `bool` results and `Wire`'s result | the package |
 | `core-collection` | slices and maps in exported signatures, a kit type's argument, a name of the package's own and a computing standard-library named slice type (`sort.StringSlice`, `bytes.Buffer`, …) included, only as `NewX` and `RestoreX` parameters | the package |
@@ -780,11 +787,12 @@ stated above; #15088 lists the ones known.
 | `out-log-use` | an adapter's `Log` result only as an argument of a logging call | the package it is in |
 | `recover-site` | every production `.go` file under `server/` that calls the builtin `recover()` has a line with its reason in `server/internal/archguard/testdata/recover_sites.txt`, and every line's file still calls it; archguard's `TestRecoverOnlyAtListedSites` checks it ("Validated and sealed") | fails at once |
 | `catch-site` | every production `.go` file under `server/` that refers to `defect.Catch` has a line with its reason in `server/internal/archguard/testdata/catch_sites.txt`, and every line's file still does; archguard's `TestCatchOnlyAtListedSites` checks it ("Validated and sealed") | fails at once |
-| `typed-visitor-impl` | a type that implements a core's `*Visitor` interface, whatever its methods' parameters are spelled, only in adapters, testkit and cores: read where it is declared in a package that reaches the core (imported, or through an adapter that hands out the core's values), and where such a package uses a type declared elsewhere, a generic one instantiated included | fails at once |
+| `typed-visitor-impl` | a type that implements a core's `*Visitor` interface, whatever its methods' parameters are spelled, only in adapters, testkit and cores: read across every non-adapter, non-testkit, non-core package of the tree (including helpers that reach no core and convert a concrete or embedded-struct visitor at run time inside generic code), and where a package that reaches the core uses a type declared elsewhere, a generic one instantiated included | fails at once |
 | `typed-discard` | no `outcome.Of` or failure dropped, by a call written as a statement or an assignment to `_`, outside cores | fails at once |
-| `typed-codec` | no core value, nor a value that holds one, passed to `fmt`, `log`, `slog`, `json.Marshal`, `MarshalIndent` or `Encode`, or a template's `Execute` | fails at once |
+| `typed-codec` | no core value, nor a value that holds one, passed to `fmt`, `log`, `slog`, `json.Marshal`, `MarshalIndent` or `Encode`, or a template's `Execute`, or passed to an `any` / `...any` parameter (such as a custom `logf func(string, ...any)`) or converted, assigned, returned, sent or placed into `any` (`context.WithValue`'s value argument aside) | fails at once |
 | `typed-map-range` | no range over a value whose type is a map in a core, a field or a named map type included | fails at once |
 | `typed-fail-compare` | no `==` or `!=` between two failures (a failure's code cannot be compared, so it panics); comparing with `nil` is fine | fails at once |
+| `typed-seam-contract` | every type argument of an exported generic function or type declared in an `application seam` package (such as `seam.NewBusMethod` and `seam.NewTypedBusMethod`, explicit or inferred) is an exported named type declared in a package listed in `contracts.txt` (recursively for generic contract types); forwarding a type parameter is allowed only from an exported generic declaration in the same seam package | fails at once |
 | `adapter-name` | an adapter exports no type named like one of its core's | the adapter |
 | `adapter-exported-result` | an adapter hands out only what the section above lists, in results (a map's keys included, and what a contract's, `db`'s or `prompts`' type can be called with), through parameters (none of type `any`, `interface{}`, a type parameter or another package's type but `io.Writer` and `http.ResponseWriter`; a contract's, `db`'s or `prompts`' type only where what it can be called with takes what an adapter may hand out, what is called on what its methods and funcs return included) and in exported fields; it has no exported variable or constant, and no exported alias or named slice, map, array, func or chan type. What it does not read is listed above | the adapter |
 | `app-exported-record` | exported structs with an exported field, in undeclared, application and library packages (contracts, `db` and `prompts` aside) | the package |
@@ -1172,7 +1180,8 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   `BusHub.request` asks `Registry.Answer` after its own cases, where the Inbox's switch was, and before the extension
   manager and the devices: the params are decoded into `P` once (a field `P` lacks is ignored), a body that does not
   decode is answered `invalid_params` as the switch answered it, and the reply is encoded as the bus encodes answers.
-  `P` and `R` are contract types. archguard's `TestModuleBusMethodsAreNoCentralCase` keeps the list off the central
+  `P` and `R` are contract types (`typed-seam-contract` in `TestDomainTyped` checks every instantiation, inferred type
+  arguments included). archguard's `TestModuleBusMethodsAreNoCentralCase` keeps the list off the central
   dispatch: it reads the cases of `BusHub.request`, of each function in package assistant it hands the method name
   to, and of the extension manager's and the devices' `Request`, and fails on a listed name among them or on a case
   whose name is not a string literal or constant. `TestTheCentralSwitchLeavesTheKernelsBusMethods`

@@ -203,22 +203,8 @@ func (c *coreChecks) typeRules(t *typeDecl, shapes map[string]*typeDecl) {
 	if t.strct != nil {
 		c.structRules(t)
 		if exported(t.name) {
-			if name, ok := singleField(t.strct); ok {
-				want := lowerCamel(t.name)
-				alt := ""
-				if strings.HasSuffix(t.name, "ID") && len(t.name) > 2 {
-					alt = lowerCamel(strings.TrimSuffix(t.name, "ID")) // MachineID{machine}
-				}
-				if name != want && name != alt {
-					c.at(f, s.Name, "core-field-name", t.name+"'s field is "+name+", not "+want)
-				}
-			}
-			sh := shape(t.strct)
-			if other, ok := shapes[sh]; ok {
-				c.at(f, s.Name, "core-distinct-shape", other.name+" and "+t.name+" share "+sh)
-			} else {
-				shapes[sh] = t
-			}
+			c.exportedFieldName(t, t.strct)
+			c.recordShape(t, t.strct, shapes)
 			for _, suffix := range []string{"Service", "Manager", "Repository", "Store", "Port", "Client", "Gateway", "Handler"} {
 				if strings.HasSuffix(t.name, suffix) {
 					c.at(f, s.Name, "core-service-name", t.name+" is a service object")
@@ -444,11 +430,96 @@ func unwrapParam(e ast.Expr) ast.Expr {
 	}
 }
 
-// knownInterfaces are interfaces of the standard library a parameter may name, which no core declares.
+// knownInterfaces are standard-library interfaces and callback func types (by full import path and name) that no core
+// declares and an adapter may not hand out or take inside a contract's type; TestContractExternalInterfacesListed pins
+// that every external interface or named func type referenced by a real contract, db or prompts type is listed here.
 var knownInterfaces = map[string]bool{
-	"context.Context": true, "fmt.Stringer": true, "fmt.State": true, "io.Reader": true, "io.Writer": true,
-	"io.ReadCloser": true, "io.WriteCloser": true, "io.ReadWriter": true, "io.Closer": true, "sort.Interface": true,
-	"iter.Seq": true, "iter.Seq2": true, "http.Handler": true, "json.Marshaler": true, "json.Unmarshaler": true,
+	"container/heap.Interface":   true,
+	"context.Context":            true,
+	"crypto.Decrypter":           true,
+	"crypto.Signer":              true,
+	"database/sql.Scanner":       true,
+	"database/sql/driver.Valuer": true,
+	"encoding.BinaryMarshaler":   true,
+	"encoding.BinaryUnmarshaler": true,
+	"encoding.TextMarshaler":     true,
+	"encoding.TextUnmarshaler":   true,
+	"encoding/json.Marshaler":    true,
+	"encoding/json.Unmarshaler":  true,
+	"expvar.Var":                 true,
+	"flag.Getter":                true,
+	"flag.Value":                 true,
+	"fmt.Formatter":              true,
+	"fmt.GoStringer":             true,
+	"fmt.ScanState":              true,
+	"fmt.Scanner":                true,
+	"fmt.State":                  true,
+	"fmt.Stringer":               true,
+	"hash.Hash":                  true,
+	"hash.Hash32":                true,
+	"hash.Hash64":                true,
+	"io.ByteReader":              true,
+	"io.ByteScanner":             true,
+	"io.ByteWriter":              true,
+	"io.Closer":                  true,
+	"io.ReadCloser":              true,
+	"io.ReadSeeker":              true,
+	"io.ReadWriteCloser":         true,
+	"io.ReadWriteSeeker":         true,
+	"io.ReadWriter":              true,
+	"io.Reader":                  true,
+	"io.ReaderAt":                true,
+	"io.ReaderFrom":              true,
+	"io.RuneReader":              true,
+	"io.RuneScanner":             true,
+	"io.Seeker":                  true,
+	"io.StringWriter":            true,
+	"io.WriteCloser":             true,
+	"io.WriteSeeker":             true,
+	"io.Writer":                  true,
+	"io.WriterAt":                true,
+	"io.WriterTo":                true,
+	"io/fs.DirEntry":             true,
+	"io/fs.FS":                   true,
+	"io/fs.File":                 true,
+	"io/fs.FileInfo":             true,
+	"io/fs.GlobFS":               true,
+	"io/fs.ReadDirFS":            true,
+	"io/fs.ReadDirFile":          true,
+	"io/fs.ReadFileFS":           true,
+	"io/fs.StatFS":               true,
+	"io/fs.SubFS":                true,
+	"iter.Seq":                   true,
+	"iter.Seq2":                  true,
+	"log/slog.Handler":           true,
+	"log/slog.LogValuer":         true,
+	"net.Addr":                   true,
+	"net.Conn":                   true,
+	"net.Listener":               true,
+	"net.PacketConn":             true,
+	"net/http.Flusher":           true,
+	"net/http.Handler":           true,
+	"net/http.HandlerFunc":       true,
+	"net/http.Hijacker":          true,
+	"net/http.ResponseWriter":    true,
+	"net/http.RoundTripper":      true,
+	"reflect.Type":               true,
+	"sort.Interface":             true,
+	"sync.Locker":                true,
+}
+
+// KnownInterface reports whether importPath.name is listed as a known standard-library or external interface.
+func KnownInterface(importPath, name string) bool {
+	return knownInterfaces[importPath+"."+name]
+}
+
+// isKnownInterface resolves pkg against a file's imports and checks knownInterfaces by full import path.
+func isKnownInterface(imports map[string]Import, pkg, name string) bool {
+	if pkg == "" || name == "" {
+		return false
+	}
+	imp, ok := imports[pkg]
+	return ok && KnownInterface(imp.Path, name)
 }
 
 // interfaceParams is core-interface-param: no func-typed or interface-typed parameter but the package's own visitors
@@ -474,7 +545,7 @@ func (c *coreChecks) interfaceParams(fd *funcDecl) {
 			}
 		case *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
 			pkg, tn := baseType(t)
-			if knownInterfaces[pkg+"."+tn] {
+			if isKnownInterface(imports, pkg, tn) {
 				bad = true
 				break
 			}
@@ -1413,7 +1484,34 @@ func (c *coreChecks) mapField(fd *funcDecl, name string) bool {
 	return false
 }
 
-// seamRules checks a seam's exported fields, variables, ports and direct field getters.
+// exportedFieldName enforces core-field-name on an exported one-field struct (or defined type over one).
+func (c *coreChecks) exportedFieldName(t *typeDecl, st *ast.StructType) {
+	if name, ok := singleField(st); ok {
+		want := lowerCamel(t.name)
+		alt := ""
+		if strings.HasSuffix(t.name, "ID") && len(t.name) > 2 {
+			alt = lowerCamel(strings.TrimSuffix(t.name, "ID")) // MachineID{machine}
+		}
+		if name != want && name != alt {
+			c.at(t.file, t.spec.Name, "core-field-name", t.name+"'s field is "+name+", not "+want)
+		}
+	}
+}
+
+// recordShape enforces core-distinct-shape on exported structs so sibling types cannot convert into each other across
+// packages. Build variants declaring the same type name are not distinct types.
+func (c *coreChecks) recordShape(t *typeDecl, st *ast.StructType, shapes map[string]*typeDecl) {
+	sh := shape(st)
+	if other, ok := shapes[sh]; ok {
+		if other.name != t.name {
+			c.at(t.file, t.spec.Name, "core-distinct-shape", other.name+" and "+t.name+" share "+sh)
+		}
+	} else {
+		shapes[sh] = t
+	}
+}
+
+// seamRules checks a seam's exported fields, variables, ports, exported struct shapes and direct field getters.
 func (c *coreChecks) seamRules() {
 	d := c.p.decls
 	types := seamTypes{}
@@ -1440,6 +1538,21 @@ func (c *coreChecks) seamRules() {
 				}
 			}
 		}
+	}
+	shapes := map[string]*typeDecl{}
+	for _, t := range d.order {
+		if !exported(t.name) || t.spec.Assign.IsValid() {
+			continue
+		}
+		st := t.strct
+		if st == nil {
+			st = types.resolveStruct(t.spec.Type, t.file, []string{t.name})
+		}
+		if st == nil {
+			continue
+		}
+		c.exportedFieldName(t, st)
+		c.recordShape(t, st, shapes)
 	}
 	check := func(fd *funcDecl) {
 		if !exported(fd.decl.Name.Name) {
@@ -1535,6 +1648,41 @@ func (types seamTypes) hasField(name string, file *File, field string, public bo
 		}
 	}
 	return true
+}
+
+// resolveStruct follows a local non-generic type name through local defined types and aliases to an underlying struct
+// declaration without unwrapping pointers or generic instantiations. When build variants declare the same name, a
+// declaration in file wins.
+func (types seamTypes) resolveStruct(e ast.Expr, file *File, path []string) *ast.StructType {
+	x := ast.Unparen(e)
+	if st, ok := x.(*ast.StructType); ok {
+		return st
+	}
+	id, ok := x.(*ast.Ident)
+	if !ok || contains(path, id.Name) {
+		return nil
+	}
+	name := id.Name
+	candidates := types[name]
+	if len(candidates) == 0 {
+		return nil
+	}
+	for _, t := range candidates {
+		if t.file == file {
+			candidates = []*typeDecl{t}
+			break
+		}
+	}
+	nextPath := append(path, name)
+	for _, t := range candidates {
+		if t.strct != nil {
+			return t.strct
+		}
+		if st := types.resolveStruct(t.spec.Type, t.file, nextPath); st != nil {
+			return st
+		}
+	}
+	return nil
 }
 
 // seamPortType checks the type a seam exports, leaving type parameter constraints outside the check.

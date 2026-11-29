@@ -1,5 +1,23 @@
 # Lessons: hub / node and networking
 
+## Detached runner lifetime and replay
+
+Detached process hosting needs a separate lifetime boundary, not only a process group: Linux service cleanup
+reaches the entire cgroup, while Windows supervisor jobs need both explicit child breakaway and permission on
+the enclosing job. A bounded replay journal must reject an expired cursor explicitly and subscribe to live output
+under the same lock used to read the replay tail (`docs/operations/node-update.md`, "Internal runner foundation").
+
+## Reds only Postgres or a later hour shows: NUL map keys, fixture times near today (2026-11-29, #18274, #18276)
+
+- A map key joined with NUL came back in the failure-notice book (#18174): every save of `assistant.failure_notices`
+  failed with `22P05` and only the Postgres test showed it, as in #9755 below. Keys of anything saved as JSON use a
+  printable separator (`todo:<id>`) or the JSON tuple encoding; a Postgres-free test can marshal the saved value and
+  look for `\u0000`.
+- A fixture time near today, fed to code that reads the real clock, is a time bomb: an echo test pinned its send to
+  01:00 UTC on the day it merged, and `echoWithin` (2 h of `time.Since`) dropped the echo from 03:00 UTC on every
+  commit. Build such times from `time.Now()`, or hand the code a fixed now when it takes one (`docs/lessons/android.md`
+  has the same pitfall).
+
 ## A stale write gives way only to a newer one already written (2026-11-28, #17826)
 
 #17817 ordered the node's host refreshes so an older snapshot cannot replace a newer one (#2133): each refresh numbers
@@ -444,6 +462,35 @@ Anything a node's event needs from that node runs on a goroutine of its own: one
 newest revision asked for, and the list is published again when its result changes a row. Test it as the hub's read
 loops are tested: hold every call to the node, check that the event is still taken, then release it and wait for the
 result (`server/internal/assistant/conversation_attention_readloop_test.go`).
+
+## state.put wrote the Store on the node's only RPC read loop (2026-11-28, #17251)
+
+`(*Machine).onEvent` handled `state.put` by calling `PutNodeSession` directly on the goroutine `rpc.Peer.Serve` uses
+for its single read loop (`Peer.OnEvent` runs in place). `storeCtx` bounded each call to `nodeStoreWait` (10 s), but
+not a run of calls: while the Store was stalled, consecutive `state.put` events each spent their budget in series, so
+for about a minute the loop read neither the node's replies nor its next requests, and that one connection's `ping`
+and `assistant.send` calls timed out together while another machine's ping on the same host stayed in milliseconds. A
+per-call timeout only caps one event; it does not decouple reply dispatch from Store latency.
+
+Keep event admission to parse, validate, log and enqueue, and give each Machine one state writer
+(`server/internal/devices/machine_state_writer.go`): a FIFO of distinct sessions, newest complete state wins per
+session, carrying a pending `CreationID` / `Incarnation` forward when the replacement omits it, bounded backoff that
+retains the newest pending value, and a bounded drain when the Machine context ends. Do not spawn one write goroutine
+per event: it loses cross-session order and bounds nothing. Store I/O takes neither `m.mu` nor `eventRetire`. A bare
+`Machine` without a run context (focused unit tests calling `onEvent` directly) keeps the old bounded inline write and
+its synchronous outcome semantics; every serving production Machine has its context installed before its connection
+serves. Prove the decoupling with a real `net.Pipe` + `rpc.Peer.Serve` test that blocks the first `PutNodeSession` on a
+gate and checks the following reply is dispatched while the gate is still held
+(`server/internal/devices/stateput_readloop_test.go`); the old synchronous code fails that assertion deterministically
+at the reply deadline, not by a wall-clock margin.
+
+Moving the write off the read loop also took away a guarantee readers relied on (#17974): a `state.load` sent after a
+`state.put` on the same connection used to read it. The node checks a stop cause that way before it closes anything
+(`saveStopCause`, `stop_provenance.go`: a miss refuses the stop with `stop_not_saved`), and the share creation receipt
+must be in the Store once a later request is answered. Before taking a write off a path, list who reads what it wrote
+next and keep that order. Here `state.load`, a request rpc already serves on its own goroutine, waits for the writer
+(`flushed`) for at most one Store call budget, so the read loop still never waits on the Store
+(`server/internal/devices/stateload_fence_test.go`).
 
 ## App connection bookkeeping uses ordered background snapshots (2026-11-15, #6889)
 
@@ -1661,6 +1708,9 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 - **`sync.Once` lazy state**: tests changing fields before first read have them overwritten by subsequent `Once` initialization. Initialize once before modifying.
 - **Private addresses in tests**: `privacy_check.py` rejects private IPv4 literals (except documentation ranges like 192.0.2.0/24). Construct numbers for private-address tests
   (`netip.AddrFrom4`, `ip4` in `ingress_test.go` / `admin_test.go`); don't write literals in comments either.
+- **Explicit Admin extension targets** (#17994). `Header.Get` returns an empty value for both empty and absent
+  selectors, and `URL.Query` drops malformed pairs. Use header values and check query parsing errors before consulting
+  the default assistant. Put the same extension ID on two test assistants so a routing mistake is visible.
 - **`curl … | sh` can ask questions**: stdin contains the script; read `/dev/tty` (`(: </dev/tty) 2>/dev/null` checks terminal availability, absent in CI / cron).
   Test interactive branches locally with `script -q /dev/null <command>` for a pty, feeding answers through stdin.
 
@@ -2708,6 +2758,8 @@ staged fixture from the package directory, check refreshed contents, and reject 
 
 A node method that answers a refusal with a plain `errors.New` / `fmt.Errorf` has no code, so `apierr.Call` treats it as `internal` and the hub answers 502 with the generic `rpc-errors.failed` summary; the real reason survives only in `detail`, which no client shows. Web words every 502 as "the hub can't respond right now", iOS and Android show "The request could not be completed": a dirty worktree or a missing upstream looked like a broken hub. A refusal the user can act on goes out as `refusal(code, english message, data)`, its code goes into `rpcFailureKeys` with a summary in every `rpc-errors` locale (name `{reason}` there to keep git's or the program's own words), and the hub then answers a 409 in the client's language. Success texts follow the same rule: answer a code (`outcome`) the clients put into their own strings, and keep an English `message` for older clients.
 
+An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`, `file.chunk`, thumbnails, `fs.list`, `fs.find`, `machine.files.*`) handed back `lstat …: no such file or directory` as it was, so a file a conversation linked and someone since deleted opened as "The service couldn't complete this request. Try again later. (HTTP 502)". A read of a path that is not there, or under a folder that is not, goes out as `not_found` (`readMissing`, node/files.go), which the hub answers 404 and the apps word as a file that is gone. Tag it where the asked path is looked up, not around a whole method that also runs other programs (thumbnails, conversions): their own missing temp folder or tool is not the user's file.
+
 ## Hot paths: a list encoded whole for each of its readers, a handler built for each request (2026-11-10, #2997)
 
 - Every inbox change makes each app GET the whole inbox, and the manager copied every item (`listed`) and encoded all of them again each time: 4.1 ms and 1.8 MB at 400 items, 19 ms and 10 MB at 1,600, usually for no change at all. `listed` reads the item alone, so the manager keeps each item's bytes for that item pointer and encodes only the items without them (`inbox_list_memo.go`): 0.33 ms and 0.6 MB at 400, most of it the answer itself. A memo like this is only as good as its invalidation, and a struct field write can't be hooked: forget the bytes where every change already passes, here `touched` (the rollback bookkeeping's stamp) and `saveInboxPrepared` (every change is saved there), and compare against the pointer so an item replaced under its id is not listed from the old one's bytes. `saveInboxPrepared` forgets them before anything else: as it starts (it can wait for another save, and it returned early before the inbox was read), as it takes the rows and after its finish, which may undo a change.
@@ -3298,3 +3350,23 @@ built-in connection, give its sessions an authority (here Orca's own update read
 the connection by something only the node knows (the bridge's hello instance), never by its runtime id or a zero peer
 PID. A test fixture with its own runtime registry does not show this: in production `n.runtimes` is the runtime
 host's registry (`node/runtimehost.go`).
+
+## Canonical to-do state during rolling upgrades (#18463)
+
+A legacy manager can still change a to-do after a canonical state is written. Keep the source facts for each state
+axis with the new value and compare them on read. Use the same to-do-first row lock order as repository binding writes
+before checking the repository revision, and lock the supervision row before writing its new round.
+
+Verification outside the transaction must carry the revision it checked into the final write. A fresh read of the
+revision at commit time alone can accept an earlier set of links. The regression edits a link during a forge lookup
+and checks that the original acceptance leaves the to-do open. On writes returning completion timestamps directly,
+round them to database precision so a reload still recognizes the same receipt or failure round.
+
+Persist an execution guard with work that can be applied after a restart, including saved judgments and a direct
+launch's creation receipt. A task may enter another run under the same ID. Reading its current epoch at replay
+time gives the old result the new run's identity.
+
+An observation can wait behind a topology transaction and arrive after an upstream reopen. Bind blocker writes
+to the edge epoch and the observed completion under ordered to-do row locks. Lock ordering prevents deadlocks
+among overlapping edits. A dependency cycle can also arise from disjoint concurrent edits, so graph changes
+serialize before checking reachability. The wake receipt and its settlement commit together.

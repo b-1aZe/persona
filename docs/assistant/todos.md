@@ -22,6 +22,8 @@ the existing active `todo`. The Web chat menu labels it Completed and opens the 
 Active task routing, supervision, counts and the existing quiet grace period still read only their original active
 links/quiet report. Unknown optional fields are ignored by older clients; native menus are not changed by this fix.
 
+A task that uses its working directory directly (#18034) is rejected before the plan is saved when the named computer, or the only reachable computer matching the placement constraints, confirms that the directory is missing. Capacity and connection failures can still wait for automatic placement. To wait for a particular offline computer, make it the only automatic placement candidate. Older nodes may return an unconfirmed directory result, which remains retryable for automatic placement. Use the existing managed scratch workspace when Persona should prepare a directory.
+
 ## Reuse hints in plan receipts
 
 The `task_plan` receipt can suggest an idle Agent in the chosen directory or worktree even after its previous to-do
@@ -153,7 +155,7 @@ Server state is stored in the hub's Postgres database (read/written by the assis
   `stage_done` (#11590) is worked out when the to-do is listed and never stored: the to-do is closed as done (not cancelled, not a failed start), its kind is not `general`, its stage is short of deploy, and nothing waits to ship (no delivery held at a PR, a merge or a switch; with a PR, only a delivery that says nothing ships). The clients then end the strip with Done after the steps it went through ("Plan ✓ — Develop ✓ — Done ✓") instead of leaving a current step. Work that went out keeps Deploy, or Verified once a check confirmed it (#3240): acceptance alone is no check of a deployment, so it never shows Verified, and a step the work never took is not ticked. Older clients ignore it and show the stored stage.
   Mid-task replies (session lists, full followed items and supervisor progress reports) and final handoffs update the same forward-only progress. List snippets ending in an ellipsis and followed items marked with `FullSize` are skipped, without fetching transcripts from the session-list handler. GitHub `/pull/N` and any host's `/merge_requests/N` or `/-/merge_requests/N` links count; bare `MR !N` does not. Web links use `PR #N` or `MR !N` respectively.
   A pending `IxPlan` approval temporarily shows `plan` before review; answering it restores the stored stage, without recording a backwards progress change. Agent-link changes recompute pending plans for both the old and new task. Other permissions and questions never imply plan approval.
-  `pr_status` is additive forge evidence, not another task state: `url`, `head_oid` (the PR head commit), `state` (`open`, `merged`, `closed`), `draft`, `review`, `checks`, `conflicts`, and `checked_at`. The existing minute deployment pass reads GitHub PRs at most once per ten minutes per open to-do, independently of whether the running hub reports its commit, after its deploy checks and on a deadline of its own (one minute), so slow forge reads never delay a deploy. Failed reads never refresh old facts. After a followed delivery PR's facts are saved, an open PR with merge conflicts and a known head routes directly to the bound Agent when `assistant.pr_events_route_to_agent` is enabled (falling back cleanly on delivery failure) or emits an urgent, actionable `pr_conflict` supervision event—including while the task is parked waiting for merge—even with no running Agent (an `external_event` PR park also wakes on open conflicts when not routed to the bound Agent). Pending conflict signals recheck the followed PR's URL, head, open state, delivery role and conflict before being rendered, so a resolved, closed, unfollowed or reference-downgraded conflict is dropped. A digest containing a conflict stays in the existing pending-signal queue while its supervisor is busy or dispatch fails; it is never folded into a rendered relay, which cannot refresh the facts before draining. Other entries batched with that conflict wait with it until dispatch can revalidate the batch. The existing `assistant.supervision_dedup` setting keeps one permanent fingerprint per task/PR URL/head, independent of Agent text and the ordinary thirty-minute expiry; a new head can notify once, but returning to an already-told head cannot. Deferred or failed dispatch releases the existing reservation. Web uses matching facts no older than fifteen minutes and no active Agent or owner decision to show **Waiting for merge**, outside **In progress** but still open, with the existing PR link and blocker labels. A known open PR becoming merged or closed returns an external-event/someone-else hold to the same supervisor's `pending_review`; merging alone never accepts or closes it. Only that hold wakes: a to-do at work, in rework or under review keeps its state. A typed wait must record `merge_review`, `ready` and the matching GitHub PR object in `evidence.url`; its reason is not an observation binding. A different typed source or kind never falls back to prose. Only legacy parks without evidence match a reason containing a PR link or `#N` (`parkWaitsOnPR`). The park identity comes from the task snapshot before the forge request and is rechecked when its ledger changes, so an old response cannot end a park created or replaced during that request. The stage's PR is checked under the stage lock first, so a PR replaced while it was read changes neither the facts nor the supervision. Older `checked_at` observations cannot replace newer facts. Typed terminal waits reconcile again if a supervision write failed after saving PR facts, including after restart; they do not require another open-to-terminal transition. The existing review signal is queued after the ledger commits, not a new delivery outbox. A merged observation moves the stage to merge only while the open to-do and its stage still name that PR, checked under the stage lock (`setTaskStageOn`). A personal priority/date hold or an unrelated post-deployment hold is not disturbed. Work that spans several PRs (#7935): the pass also reads up to four of the to-do's earlier PRs (`PRs`, newest first, skipping ones already known merged or closed), kept per PR in the stage record (`prs_status`) and published as `other_prs` (the same fields, newest first). The to-do waits for merge while any of its PRs is fresh, open and non-draft, and each open one shows with its own blockers; any followed open delivery PR can raise `pr_conflict` or route a merge conflict to the bound Agent (#15611). A PR becoming merged or closed wakes the supervisor only once no other PR it follows is open or still unread, and only a park whose reason names one of its PRs. Older clients ignore these facts.
+  `pr_status` is additive forge evidence, not another task state: `url`, `head_oid` (the PR head commit), `state` (`open`, `merged`, `closed`), `draft`, `review`, `checks`, `conflicts`, and `checked_at`. The existing minute deployment pass reads GitHub PRs at most once per ten minutes per open to-do, independently of whether the running hub reports its commit, after its deploy checks and on a deadline of its own (one minute), so slow forge reads never delay a deploy. Failed reads never refresh old facts. After a followed delivery PR's facts are saved, an open PR with merge conflicts and a known head routes directly to the bound Agent when `assistant.pr_events_route_to_agent` is enabled (falling back cleanly on delivery failure) or emits an urgent, actionable `pr_conflict` supervision event—including while the task is parked waiting for merge—even with no running Agent (an `external_event` PR park also wakes on open conflicts when not routed to the bound Agent). Pending conflict signals recheck the followed PR's URL, head, open state, delivery role and conflict before being rendered, so a resolved, closed, unfollowed or reference-downgraded conflict is dropped. A conflict waits for its supervisor to be ready. The to-do Outbox deduplicates the routed event or supervisor wake by task, PR, and head. Returning to an already-delivered head reuses its receipt. Web uses matching facts no older than fifteen minutes and no active Agent or owner decision to show **Waiting for merge**, outside **In progress** but still open, with the existing PR link and blocker labels. A known open PR becoming merged or closed returns an external-event/someone-else hold to the same supervisor's `pending_review`; merging alone never accepts or closes it. Only that hold wakes: a to-do at work, in rework or under review keeps its state. A typed wait must record `merge_review`, `ready` and the matching GitHub PR object in `evidence.url`; its reason is not an observation binding. A different typed source or kind never falls back to prose. Only legacy parks without evidence match a reason containing a PR link or `#N` (`parkWaitsOnPR`). The park identity comes from the task snapshot before the forge request and is rechecked when its ledger changes, so an old response cannot end a park created or replaced during that request. The stage's PR is checked under the stage lock first, so a PR replaced while it was read changes neither the facts nor the supervision. Older `checked_at` observations cannot replace newer facts. Typed terminal waits reconcile again if a supervision write failed after saving PR facts, including after restart; they do not require another open-to-terminal transition. A saved PR observation carries the evidence needed to queue its review wake again after a restart. A merged observation moves the stage to merge only while the open to-do and its stage still name that PR, checked under the stage lock (`setTaskStageOn`). A personal priority/date hold or an unrelated post-deployment hold is not disturbed. Work that spans several PRs (#7935): the pass also reads up to four of the to-do's earlier PRs (`PRs`, newest first, skipping ones already known merged or closed), kept per PR in the stage record (`prs_status`) and published as `other_prs` (the same fields, newest first). The to-do waits for merge while any of its PRs is fresh, open and non-draft, and each open one shows with its own blockers; any followed open delivery PR can raise `pr_conflict` or route a merge conflict to the bound Agent (#15611). A PR becoming merged or closed wakes the supervisor only once no other PR it follows is open or still unread, and only a park whose reason names one of its PRs. Older clients ignore these facts.
 
   Terminal-PR binding reuses the existing supervisor-review handoff; it does not directly send the Agent an acceptance instruction. The bound source can be an earlier, already terminal PR when the last other followed PR resolves. A terminal fact from before the active park cannot resolve its typed source indirectly: the source is rechecked, so a reopened source is not mistaken for an ended wait. The existing current-PR plus four-earlier-PR sample stays intact; a bound source outside it adds at most one read per existing poll interval, rather than displacing another open or unknown PR. New GitHub comments/reviews still use the existing task-linked Inbox path and its opt-in `assistant.inbox_signals`; this change neither enables that switch nor adds participant-specific reply, CI/run, deployed-version or GitLab observers. Aggregate review/check labels alone have no event identity or submission time and are not treated as fresh wake events.
 
@@ -216,7 +218,7 @@ Ledger for tasks supervised by the main chat (#3124, `docs/assistant/unified-ent
 - `done_when` (jsonb, NOT NULL, DEFAULT '[]'): acceptance criteria (string array); `expect_minutes` (integer, NOT NULL, DEFAULT 0): expected minutes.
 - `state` (text, NOT NULL, DEFAULT ''): `''` in progress, `pending_review`, `rework`, `needs_user`, `accepted`, `cancelled`; `round` (integer): rework round.
 - `reviews` (jsonb, NOT NULL, DEFAULT '[]'): each review (`verdict`, per-item `checks`, `note`), at most 20 kept; `updated_at` (timestamptz).
-- `owner_work` (jsonb, NOT NULL, DEFAULT '[]'): per linked Agent session, its latest authenticated owner instruction (time, `app` / `terminal` source, 200-character excerpt) and the latest Persona assignment sent to that session. It is private server evidence for the close guard, not part of the to-do's API shape.
+- `owner_work` (jsonb, NOT NULL, DEFAULT '[]'): per linked Agent session, its latest authenticated owner instruction (time, `app` / `terminal` source, 200-character excerpt) and the latest Persona assignment sent to that session. The ledger keeps instruction excerpts private. An accepted review can record the count of unconfirmed instructions.
 - `pending_since` (timestamptz, NULL): when the task entered `pending_review`; kept by every write while the review waits, NULL in every other state. Android and Apple read it to tell a supervisor's review under way from one that is overdue; the web lists every review alike (`docs/assistant/unified-entry.md` "Needs you and In progress: each thing once (#3387)"). Rows already waiting when the column was added started from `updated_at`.
 
 ### 6. task_briefs and task_brief_todos tables
@@ -278,7 +280,7 @@ Link/release semantics:
 | GET | `/api/v1/todos/places` | The To-dos sidebar's places with the list's counts → `{"places", "counts"}` (#10226, `assistantwire.TodoPlaces`): All To-dos, Today and Upcoming, then each project with an open to-do and its part of Needs you; across managers the hub adds All To-dos', Today's and Upcoming's numbers and the counts up and keeps each manager's projects, stamped with `manager`; no manager with the route 404 (a manager that failed otherwise: its answer), an older hub 405 |
 | GET | `/api/v1/todos/{id}/images/{image}` | The exact bytes of an image attached to the to-do (#11084), with its validated MIME, `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`; full and answer-role devices may read it through the same authenticated manager path as the to-do, anonymous callers and extension tokens may not. The to-do rows in list and detail carry only additive `images` metadata (`id`, `mime`, `width`, `height`, manager-relative `url`, optional `name` and `size`), never base64 or a machine-local path; missing to-do or image 404 |
 | POST | `/api/v1/todos` | Create `{"title", "notes"?, "due_at"? \| "due_date"?, "remind_at"?, "priority"?, "project"?, "kind"?, "responsible"?, "images"?}` → `{"todo": Todo}`; `kind` `concern` records one of the owner's concerns ("Concerns"; without the hub's database 503), `todo` or none a to-do, anything else 400; `responsible` `{"kind": "session" \| "person", "name", "machine_id"?, "session_id"?}` records a non-Persona responsible party (#12712; invalid kind or blank name 400); nonempty `title` required (400); `due_at` / `remind_at` RFC 3339, `due_date` `YYYY-MM-DD`, `priority` `high` / `normal` / `low` / `""`, `project` a knowledge-base project's slug or name (stored as its slug), anything else (or both due fields, or no such project) 400; read-only role (watch) 403. Each `images` entry is `{"id", "mime", "data", "name"?}`: a UUID, `image/jpeg` or `image/png`, base64 of a complete image of that type, and an optional display name. At most 50 images, each at most 1 MiB decoded; malformed content or a false MIME label 400, an oversized image or too many 413, and no to-do or image is written on rejection. Repository bindings and images commit atomically. The Web shows the picker only while `hello.features` lists `todo_images`, so an older manager cannot silently drop the new field. If a response nevertheless lacks the submitted metadata, the client deletes the incomplete to-do before showing an error; a failed cleanup is reported, never hidden. With `X-Persona-Op-Id` **and at least one image**, the hub's `todo_create` operation receipt returns the first answer to the same request instead of creating twice; a different request under that ID is 409 `op_id_reused`. An image-less create (no `images` field, `images: []` or `images: null`) keeps its pre-image behavior even with the header; without the header either create behaves as before |
-| PATCH | `/api/v1/todos/{id}` | Edit `{"title"?, "notes"?, "done"?, "due_at"? \| "due_date"?, "remind_at"?, "priority"?, "project"?, "part_of"?, "after"?, "responsible"?}` → `{"todo": Todo}`; only supplied fields change; `responsible` sets `{"kind": "session" \| "person", "name", "machine_id"?, "session_id"?}` or clears with `null` (#12712; invalid payload 400); `part_of` / `after` as "Requests in pieces" says (`""` / `null` / `[]` clear them, a link the manager refuses 400); `null` (or `""`) clears a due date or reminder, `""` takes it out of its project; either due field replaces the other; a new `remind_at` is pushed again; user completion-state changes clear `done_by` / `done_reason`, and reopening records `reopened_at`; `"done": true` on a to-do whose agent never started (closed by the hub with `start_error`) is the owner closing it: `start_error` cleared, `done_at` now (#3713); `"done": true` on an open concern 409 (only its report closes it, "Concerns"); missing 404; read-only role 403 |
+| PATCH | `/api/v1/todos/{id}` | Edit `{"title"?, "notes"?, "done"?, "due_at"? \| "due_date"?, "remind_at"?, "priority"?, "project"?, "part_of"?, "after"?, "responsible"?}` → `{"todo": Todo}`; only supplied fields change; `responsible` sets `{"kind": "session" \| "person", "name", "machine_id"?, "session_id"?}` or clears with `null` (#12712; invalid payload 400); `part_of` / `after` as "Requests in pieces" says (`""` / `null` / `[]` clear them, a link the manager refuses 400); `null` (or `""`) clears a due date or reminder, `""` takes it out of its project; either due field replaces the other; a new `remind_at` is pushed again; user completion-state changes clear `done_by` / `done_reason`, and reopening records `reopened_at`; `"done": true` on a to-do whose Agent never started (recorded with `start_error`) is the owner closing it: `start_error` cleared, `done_at` now (#3713); `"done": true` on an open concern 409 (only its report closes it, "Concerns"); missing 404; read-only role 403 |
 | POST | `/api/v1/todos/retitle` | Give short titles to task to-dos previously named from the prompt's first line ("To-do titles") → `{"dry_run", "todos": [{"id", "old_title", "new_title"}]}`; `?dry_run=1` lists without changes; read-only role 403 |
 | POST | `/api/v1/todos/import/reminders` | Import reminders from the phone `{"items": [{"external_id", "title", "notes"?, "due_at"? \| "due_date"?}]}` → `{"created", "updated", "unchanged", "skipped"}` ("Imported from Reminders"); at most 1000 items; a missing `external_id`, an unreadable or doubled due date 400 (nothing of the batch taken); read-only role 403 |
 | POST | `/api/v1/todos/{id}/accept` | Verify a to-do from a briefing's Accept button `{"asked_at"}` (the `brief` feed item's `accept[].asked_at`, `docs/protocol/protocol.md`) → `{"ok":true}`; when no Agent can receive a recorded decision (none live, its computer offline or its Agents not listed, or a send that failed before anything was typed, such as the node's "Authentication required", #17431), the same 200 carries `delivered:"none"` and `reason` (why, one line in the request's language) and the supervisor receives the choice; no `asked_at` 400; not the round that waits now (the to-do was reopened or asked again since), already verified or never asked 409; another delivery failure answers 502 with code `accept_not_taken`, in the request's language with the reason (nothing taken or recorded, `delivered:"none"`, the button works again); a send whose answer never came or that the node isn't sure of 502 `send_in_doubt` (`delivered:"unknown"`, or `"yes"` when it reached the Agent and what followed failed), which says the recommendation may be with the Agent already and to look before taking it again (#10465; the round still waits); the Agent's node refused it with a code of its own 423 with that code (`delivered:"none"`, #7343; not the 409 other node calls answer, `apierr.Call`: the installed iOS and Android apps, and web pages before #7343, take any 409 on this route for "already handled" and lock the button, while 423 reads as a failure to all of them, which shows the hub's sentence and keeps the button): `dialog_open` (a dialog has its terminal) also carries `machine_id` / `session_id` of that Agent and `dialog`, the dialog's first line (read off its screen when the node did not say it: a Codex picker such as "Approaching rate limits"), and the web's decision row says so on the row with an **Open terminal** button, rather than taking it for a round already answered; the stored asks could not be read or the acceptance could not be saved 503 (nothing verified, the button works again); the ask may have no Lark card (the bot is not set up, or its task reports are off); read-only role 403 |
@@ -300,6 +302,19 @@ Link/release semantics:
 | PATCH | `/api/v1/todos/{id}/decisions/{did}` | Mark supersession after the fact `{"supersedes_id"}` (empty string undoes) → `{"decision": Decision}`; same rules; missing 404; read-only role 403 |
 | POST | `/api/v1/sessions` | Create session, optional `todo_id`: after successful creation, automatically link within the same request; missing to-do 404, completed 409, read-only role 403 |
 | POST | `/api/v1/sessions/{mid}/{sid}/messages` | Send message, optional `todo_id`: automatically link after success; missing to-do 404, completed 409, read-only role 403 |
+
+For `todos_v2` reads, the manager uses one settings snapshot for rows, counts, the board, and the list revision.
+The optional `child_summary` counts direct children across the full history using the same views as the list.
+`parent_title` names the direct parent when the manager can resolve it. Both fields can appear on rows and on
+their entries in `board.status_groups` and `board.sidebar_tree`, even when `closed_limit` omits the related to-dos.
+When the hub merges several managers' lists, `boards_by_manager` maps the IDs of managers that supplied a board to
+their complete board objects. A request scoped to one manager can use its existing `board` field.
+
+Dependency readiness uses to-do completion, required acceptance, bound PR observations, and explicit blocker resolution.
+Legacy `unlock_stage`, `unlock_contracts`, and stage-blocker conditions remain readable as context. An approved `after`
+edge still names its prerequisite after a Labs rollback. The `GET /api/v1/todos/mergetrain` read endpoint retains its
+`repos` and `by_todo` shape under `todos_v2`. Its position labels are display context, and entries give the observed
+`conflicts`, `head_oid` and `checked_at`. Saved merge-train rows remain in storage, while Agents coordinate the work.
 
 ### Session decoration fields
 In session lists (`GET /api/v1/sessions` and WebSocket `sessions` pushes), hub injects to-do fields using the assistant snapshot's report (`todos.links`):
@@ -391,7 +406,7 @@ Clients calculate to-do runtime state live from linked active Agents; it is not 
 
 | Priority | State | Condition |
 | :--- | :--- | :--- |
-| 0 | Didn't Start | Agent for a task created from chat failed to launch; assistant ends the to-do (`done_at` + `start_error`, #1077); client shows failure/removal, not active. It still waits on the owner: the To-dos SOP counts it open while rule 1 keeps it in Waiting on you, and so do the assistant's snapshot (marked "（没开起来）" in its open index) and `todo_get` (#10365). A supervised task whose new tab is kept by its computer (`shell_waiting`, `agent_start_stalled`) is first remedied, still "starting" to clients ("Remedying a start" below) |
+| 0 | Didn't Start | Agent for a task created from chat failed to launch; the manager records `open` / `start_failed`. The v1 API carries the failure time in `done_at` with `start_error` (#1077). It still waits on the owner: the To-dos SOP counts it open while rule 1 keeps it in Waiting on you, and so do the assistant's snapshot (marked "（没开起来）" in its open index) and `todo_get` (#10365). A supervised task whose new tab is kept by its computer (`shell_waiting`, `agent_start_stalled`) is first remedied, still "starting" to clients ("Remedying a start" below) |
 | 1 | Done | Explicit user completion or main-chat review acceptance (`done_at != null`); `done_by = "auto"` is a legacy state from before #5732. Cancelled rows are a separate state with their reason, not Completed |
 | 1.5 | Timed out | `supervision.state == "timed_out"`: an unattended stalled terminal Agent was stopped after `max(60 minutes, expect_minutes × 3)` without supervisor action or real progress. The to-do stays open and retains the original session and workspace; **Continue** resumes that session through `POST /api/v1/todos/{id}/retry`, and a new turn clears the timeout. An unrecoverable conversation keeps its invalid-conversation refusal instead of resuming. Runtime-owned sessions do not get this state (#4784; `docs/assistant/unified-entry.md` "Supervision") |
 | 2 | Needs You | A linked active Agent is `needs_you` (waiting for question, plan approval or authorization) |
@@ -602,7 +617,7 @@ Nonempty `skip` means automatic flow would not judge this to-do (`not_a_task` ma
 This catches up after a turn end the hub missed, such as a restart mid-turn, and after a verdict that was only shown.
 It runs only when the automatic flow would judge the to-do (no `skip`) and its agents are not working.
 
-1. It reads the agents' last replies and moves the stage and delivery from them through the deploy check ("Deployed needs evidence" in `docs/assistant/todo-status-sop.md`). Deployed work is asked to be verified.
+1. It reads the Agents' last replies for context and checks deployment evidence against the bound delivery PR. Verified deployments can ask for acceptance.
 2. It judges, keeps the verdict as the to-do's `check`, and moves the task on: `done` waits for the main conversation's review, `needs_user` waits for the owner, and unfinished work stays open. It never closes the to-do.
 
 The answer adds `applied` (whether it wrote) and `stage`. Without `apply` nothing changes.
@@ -628,36 +643,32 @@ For a structured task, an explicit `delivery_pr` uses a saved delivery link or t
 The hub uses the linked PR's draft, review and check status, and the running build's commit, to update the phase and
 the existing `stage` and `delivery` fields. For example, pending checks on a ready PR can put the task in Waiting and
 a confirmed deployment moves it to Reviewing. Waits on other dependencies keep their own target and reason.
-The Agent's done report still goes through the existing acceptance checks. Tasks without structured runtime state
-keep the older report handling.
+`Stage` gives Agents progress context. Delivery writes leave it independent, and the task's review uses its explicit
+completion mode and saved delivery evidence.
 
 (#3306, #12034, lessons in `docs/lessons/delivery.md`) Assistant setting `delivery_gate` (`assistant.delivery_gate` in `persona_settings`, `PUT /api/v1/assistant` with `{"delivery_gate": "off" | "merged" | "live"}`, and Web Settings › Assistant › Agent follow-up) controls the three-tier delivery closeout gate, while keeping full backward compatibility with the legacy boolean `assistant.done_needs_delivery` (`true` maps to `live`, explicit `false` maps to `off`, both unset defaults to `merged`):
 
-- **`merged` (default)**: for supervised tasks with linked PR(s) (`pr_url`, review `link`, or saved repository `pull_request` links) and/or linked repository `issue` links, `task_review accepted` verifies that every PR is merged and every linked issue is closed before closing the to-do. Otherwise it refuses premature acceptance and instructs the supervisor to `park` the task (`waiting_on: "external_event"` with `evidence.kind: "external_event"`, `url`, `pr_event: "terminal"`, or `waiting_on: "someone_else"` with `evidence.kind: "merge_review"`) until merge and issue closure—so `sweepPRStatuses` / `parked_due` wakes the supervisor for final verification and closeout. `outcome: "cannot"`, non-PR/non-issue tasks, read-only tasks, and tasks whose brief/criteria explicitly opt into PR-only/draft-only scope are not held. Uncheckable/rate-limited GitHub checks return a temporary verification error without marking work unfinished; unreadable non-GitHub hosts add a reply note and do not block.
-  - **Link roles (`delivery` vs `reference`)**: a saved repository link carries a `role` (default `delivery`; rows saved before roles existed read as `delivery`). The gate verifies only `delivery` links, issues included (#14050); `reference` links are display-only. A reference PR is excluded even when its URL was also copied into the legacy stage PR field. A refusal for an open issue names the ways out: ask its maintainer to close it, or, when the work is delivered without it, set the issue link's role to `reference` with `todo_repository_links_set` and accept again. At import, prose that explicitly frames a PR as related work or background (a "Related work" line, an explicit "Background:" marker, a "not this task's delivery" clause, or a runtime citation footer) stores it as `reference`. At acceptance, a still-default `pull_request` link the GitHub forge can prove was opened by someone other than the authenticated viewer is downgraded to `reference` automatically; when ownership cannot be established (GitHub unconnected, non-GitHub host, unknown author) the conservative `delivery` default stays and the gate still holds. The role is editable through `PUT /api/v1/todos/{id}/repositories/{repo_id}/links` (and the `todo_repository_links_set` MCP tool), which is the supported alternative to deleting a misattributed link.
+- **`merged` (default)**: for supervised tasks with linked PR(s) (`pr_url`, review `link`, or saved repository `pull_request` links) and/or linked repository `issue` links, `task_review accepted` verifies that every PR is merged and every linked issue is closed before closing the to-do. Otherwise it refuses premature acceptance and instructs the supervisor to `park` the task (`waiting_on: "external_event"` with `evidence.kind: "external_event"`, `url`, `pr_event: "terminal"`, or `waiting_on: "someone_else"` with `evidence.kind: "merge_review"`) until merge and issue closure—so `sweepPRStatuses` / `parked_due` wakes the supervisor for final verification and closeout. `outcome: "cannot"` and tasks without delivery links can close without those checks. Use an explicit `completion_mode` of `draft` or `ready` for PR-only scope. Uncheckable/rate-limited GitHub checks return a temporary verification error without marking work unfinished; unreadable non-GitHub hosts add a reply note and do not block.
+  - **Link roles (`delivery` and `reference`)**. The gate verifies delivery links, including issues (#14050). Older saved links with an omitted role read as `delivery`. A saved reference overrides the legacy stage PR field. Automatic PR imports from reports require task ownership proof (#18165). Unowned report links stay in the report. For legacy tasks without a structured delivery contract, acceptance can recover a verified artifact or correct a confirmed misbound PR. Existing explicit delivery links take precedence. An open issue can be closed by its maintainer or switched to `reference` when the task is delivered without it. Edit the role with `todo_repository_links_set` or `PUT /api/v1/todos/{id}/repositories/{repo_id}/links`.
 - **`off`**: closes strictly on `done_when` with no PR/issue or deploy delivery gate.
 - **`live` (legacy `done_needs_delivery: true`)**: a code-change task is "done" only when live and tested, not when a PR is opened or merged. Judging only whether an Agent says finished leaves many tasks at "PR opened", "merged but off by default" or "not deployed" while showing Done. Enable via `assistant.delivery_gate` = `"live"` or legacy `assistant.done_needs_delivery` = `true` (`PUT /api/v1/assistant` with `{"delivery_gate": "live"}` or `{"done_needs_delivery": true}`); effective from the next judgment and next dispatched task. When `live` is active:
 
-- **State criteria at dispatch**: for non-read-only tasks created by `task_plan`, hub appends delivery criteria to the Agent's first message (dispatch prompt, `prompts/assistant/task_delivery.md`): done = live and tested, with measurements;
-  if rules permit self-merge/deploy/enable, finish the whole path; if current user approval is required (merging a repo not owned by user, production deploy, enabling an off-by-default feature, outbound messaging), stop one step before approval and state what needs approval;
-  first try to resolve CI/other-person/environment blocks yourself; if impossible, state where and who can unblock. Fixed last line: `交付：<已上线并实测 | 停在 PR | 已合未上线 | 默认关待启用 | 不涉及上线>；卡点：…；谁来解：…` ("Delivery: <live and tested | at PR | merged, not live | off by default, awaiting enablement | no deployment involved>; blocker: …; who can resolve: …"). Read-only tasks omit it. While the triage's `closeout` switch is on the prompt also asks for a closeout, and the line is then the one just before that block instead of the last (`docs/assistant/agent-work.md`, "Closeout"); the line is read wherever it stands in the reply.
-- **Judge one more thing**: the "Automatic completion" model also returns `delivery` (`live` / `pr` / `merged` / `off` / `none`), `gate` (blocking gate), `unblock` (`user` / `agent` / `other`), taking the Agent's line as authoritative unless contradicted by the body.
-  If model omits it, use Agent's line; if neither exists, `none`. If `live` (or not judged) but reply mentions a PR without deployment or TestFlight build-number wording, treat as `pr` / `merged`, unless the Agent's line says live.
-- **`live` needs evidence** (#3205): a `live` the judge (or the Agent's line) gives is checked against the running hub; the hub's commit not containing the PR's merge commit (or the check failing) makes it `merged` with the gate "等部署…" / "等确认部署…" (`docs/assistant/todo-status-sop.md` "Deployed needs evidence").
-- **Only `live` and `none` count as delivered**: if `verdict` is `done` but delivery incomplete, change to `undelivered` and keep the to-do open. Even a delivered `live` task stays open for the main conversation's acceptance (#5732).
-- **A supervisor's `accepted` is held to the active delivery gate** (#6428, #12034, `assistant/supervise_review_delivery.go`): under `merged` (default), `task_review accepted` refuses while any linked PR is unmerged or any linked repository issue is still open (guiding the supervisor to `park` until merge/closure); under `live` (`done_needs_delivery: true`), it additionally requires the PR to be contained in the running hub (not merged, merged but not in the running hub, not named by its deployed-commits file, or check failing; where the running hub cannot be checked against, the PR still has to be merged, and PR-only criteria do not override `live`). Under `off`, no delivery gate runs. `outcome: cannot` and tasks with no linked PR or issue are never held.
-- **Delivery PRs wake open tasks, parked ones too** (#13100, #14049, `assistant/pr_merge_wake.go`, `assistant/pr_link_follow.go`): the PR status sweep also reads delivery-role (or role-less) repository-link PRs the stage does not name, by adding them to the stage's earlier `prs`; `reference` links stay out. When every delivery PR is merged or closed with at least one merged (the last may close rather than merge), the supervisor gets one `pr_merged` wake per PR, idempotent across sweeps and restarts. A park waiting on that PR keeps its own `review` wake; any other park (a date, someone else) is not ended, and the wake names what it waits for. A wake for a PR closed unmerged names the task's other linked PRs that may continue it.
+- **State criteria at dispatch.** For tasks requiring live delivery, the dispatch prompt asks for real measurements and reminds the Agent to obtain any required approvals. `report_to_supervisor` can record `delivery_pr` and `wait_state`.
+- **Delivery evidence.** Structured tasks use their bound PR and deployment observations. Legacy done judges can return explicit `delivery`, `gate`, and `unblock` fields. The hub checks a reported live delivery against the bound PR and running build where available. Gate text describes the wait, and `unblock` identifies its actor.
+- **Review criteria.** `completion_mode` of `draft` or `ready` uses the task's criteria. `landed` uses the merged gate, and `verified` uses the live gate. `inherit` and older missing values use the configured gate. Explicit owner requests and `user_check` keep their own review rules.
+- **Delivery PRs wake open tasks, parked ones too** (#13100, #14049, `assistant/pr_merge_wake.go`, `assistant/pr_link_follow.go`): the PR status sweep also reads delivery-role (or role-less) repository-link PRs the stage does not name—for both supervised tasks and open concerns—by adding them to the stage's earlier `prs`; `reference` links stay out. When every delivery PR is merged or closed with at least one merged (the last may close rather than merge), the supervisor gets one `pr_merged` wake per PR, idempotent across sweeps and restarts. A park waiting on that PR keeps its own `review` wake; any other park (a date, someone else) is not ended, and the wake names what it waits for. A wake for a PR closed unmerged names the task's other linked PRs that may continue it. For an open concern (`kind = "concern"`), when all directly bound delivery PRs have merged and no `part_of` child remains open, the hub emits one durable, idempotent `pr_merged` wake to the main conversation instructing independent verification and `concern_report` closeout (never `task_review` or auto-close).
 - **PR feedback routing** (#16782) uses the opt-in `assistant.pr_events_route_to_agent` setting. On the task's current GitHub PR, it covers substantive `COMMENTED` reviews (review text and inline findings together, even after approval) and discussion comments on both Ready and Draft PRs. The hub sends directly to an idle Agent, queues behind an active turn, and notifies the supervisor when the Agent is stopped. The first complete read sets the starting point for each feedback stream. Later polls retry failed reads or writes and deduplicate discussion comments across new commits.
+- **Durable to-do delivery** (#18464). The Outbox uses a PostgreSQL manager setting per to-do. A delivery round and purpose identify each envelope. PR status writes save a replayable observation in the same transaction. Blocker resolutions already leave a durable wake claim, and prerequisite and child completion sweeps reconstruct their wakes from committed facts. The same PR event envelope follows a worker attempt and any supervisor fallback. Relay admission and node queueing leave a delivery dispatched. The worker's confirmed send or the recipient's matching transcript entry acknowledges it. Replay checks the current task and delivery target before sending again. Concern closeout receipts cover only the PRs and child set carried by that wake.
 - **PR feedback during an owner decision** (#16782) goes to the supervisor as separate `needs_user_external_info` events when the same setting is enabled. The hub keeps the pending decision card intact and checks the current PR and decision round before sending. The supervisor can use the new context to decide how to follow up.
 - **Post-closure PR follow-up** (#12371, `assistant/pr_followup.go`, table `todo_pr_followups`): acceptance subscribes to the task's own delivery PRs (`pr_url` and the stage-tracked `prs`) and skips PRs already known to be merged. The deploy pass (`sweepPRFollowups`, on the same pass as `sweepPRStatuses`) removes a subscription when the PR merges or closes. It saves a terminal notice only when an earlier follow-up poll saw the PR open or the forge dates the event after task closure. A new **merge conflict** or **changes-requested review on the current head** saves one notice per head (`notified_conflict_head` and `notified_review_head`). Follow-ups are carried into the original supervisor conversation (`supervision.supervisor`, falling back to `origin`) on its next turn without waking it. The task stays closed. When GitHub is not connected or the PR's host has no code host that can read review status, the subscription persists `watch_status = "host_not_connected"` (with `watch_reason` `"host_not_connected"` or `"unsupported_host"` and `watch_updated_at`) without updating `last_observed_at` or sending spam notices, surfaces honestly as unwatched in the daily briefing (`brief_body.pr_followups`), and returns automatically to `"active"` watching once a later sweep polls the PR successfully. Transient network/forge errors leave the stored watch status unchanged for retry. Actively watched non-terminal subscriptions silent for more than 24 hours also surface in `brief_body.pr_followups`.
-- **A bare `accepted` is refused when the result does not settle the task or leaves multi-scope work uncovered** (#12026, #13169, `assistant/supervise_accept_guard.go`, `assistant/supervise_accept_scope_guard.go`): nothing is written and the error names the fix when (1) the review's note/reason/checks or the Agent's last reply show a closeout whose status is not done, a blocker only the owner can clear (missing owner-only information), or an inconclusive / ineffective / partly-done result, or (2) a reliably structured multi-scope brief/notes (or an explicit out-of-scope list recorded while closing, or an unsettled `outcome` decision carrying an owner-confirmation condition) has scope not covered by met checks, positive evidence, or a linked follow-up to-do / open linked owner ask (unstructured briefs without such leftovers fail open). The supervisor must instead send `needs_user` (`why_owner: only_owner_knows` for missing owner information), `accepted` with `user_check: true` so the to-do stays in Needs you until the owner passes it (the intended path for read-only research and evaluations), or hand out a linked follow-up to-do (`part_of` / `after`) first. `user_check` and `outcome: cannot` are deliberate closures the guards let through; a question written only in chat text never reaches Needs you.
-- **An accepted review must account for reported deferred scope** (#13168): when work from the original brief is held for a later decision or hand-off, report it in `deferred_scope` even if all `done_when` checks pass. Use `needs_user` for a decision, `accepted` with `user_check: true` to leave an owner verification ask, or identify an open related to-do with `follow_up_todo_id`. A same-task decide card is kept open until answered.
-- **Owner instructions after dispatch stay visible to the close guard** (#15406, `assistant/supervise_owner_instruction.go`): the hub keeps the latest owner-authored message per linked Agent session with its time, authenticated source (`app` or the terminal Agent-message route), message id when present, and a short excerpt, plus the latest assignment Persona delivered to that session. A bare `accepted` is refused when that instruction is newer than the assignment and the latest Agent reply after it is not a complete work report, or that report is not `done` / still has `Missing:` or `Waiting:`. This applies to a conversation supervisor and to a task leader accepting a worker. A complete `done` report after the instruction clears it. Criteria revised through `task_scope` count as a newer assignment and go through the existing per-criterion checks. The records are server-only, are not shown by `todo_get` or the apps, and the refusal exposes the excerpt only to the task's responsible supervisor. `accepted` with `user_check: true`, the owner completing the to-do in the app, or a task leader asking the conversation above to collect that confirmation, remains the explicit owner-confirmation path.
+- **Acceptance requires a settled result and accounted-for scope** (#12026, #13169, #17084). The hub checks the review and the Agent's last reply for an unfinished closeout, an owner-only blocker, or an inconclusive result. Structured uncovered scope needs evidence, a linked follow-up or an owner decision. An outstanding Closeout `Waiting` line or an actionable `Missing` line prompts the supervisor to record its exact text in `deferred_scope` with a linked follow-up, match it to a reviewed finding, or use `needs_user`. These checks apply when requesting owner verification with `user_check`. An explicit `outcome: cannot` can close without a Closeout follow-up disposition.
+- **An accepted review must account for reported deferred scope** (#13168): when work from the original brief is held for a later decision or hand-off, report it in `deferred_scope` even if all `done_when` checks pass. Use `needs_user` for a decision or identify an open related to-do with `follow_up_todo_id`, including when the owner will verify the finished work. A same-task decide card is kept open until answered.
+- **Owner instructions after dispatch** (#15406, #18464). The hub keeps the latest authenticated owner instruction and assignment per linked Agent session. `todo_get` shows eligible supervisors the `unconfirmed_owner_instructions` count for the open task. Accepted reviews record that count for audit. A later assignment covers the instruction, and the supervisor checks any revised criteria. The supervisor can accept with incomplete evidence or request the owner's explicit verification with `user_check`.
 - A supervisor can change the estimate without reopening the scope. With `expect_minutes` and no `done_when`, the change and reason belong to the scheduling history. They grant no authority to do additional work. The review clock moves and a pending continuation keeps its Start action. For a change to the work as well, supply the effective criteria. Read `scope_revision` with `todo_get` before explicitly binding a continuation to a revision.
 - **`task_scope` cannot extend a card-less review wait** (#12648, `assistant/task_scope_guard.go`): when a finished task has sat in `pending_review` past the settle window with no card the owner can answer — no open acceptance/conclusion ask, no pending worker interaction and no worker still working — an estimate extension or any other scope change is refused before the brief is written. The hub cannot tell an owner wait from a review the supervisor is merely late on, so the refusal states only that (minutes waited, no owner card) and names the whole review vocabulary: `accepted`/`rework`/`cancelled` when no owner input is needed, `needs_user` or `accepted`+`user_check` when the owner truly must act. It only fires after the same ten-minute settle the watch uses, so a card on its way is not mistaken for a silent wait; a going-on task, one inside the settle window, and a parked task (its own owner-action admission) are unaffected.
-- **To-do shows the blocker**: judgment results except `not_done` are recorded in to-do `delivery` (`{"state", "gate", "unblock", "at"}`, settings `assistant.todo_stages` alongside stage strip, no new table); delivery replaces unconfirmed reply-keyword guesses (PR → review, merged → merge, off by default/live → deploy), but never rolls stored progress back or caps a deployment confirmed by the deploy gate. Explicit verification is recorded only after an acceptance is saved; a supervisor's `accepted` alone does not verify a high-priority task still awaiting its owner. All stage writes are forward-only except an explicit review withdrawing verification (`unverified`) from `verify`; rework, `cannot` and a requested user check do not count as verification.
+- **To-do shows the blocker.** The `delivery` fields (`state`, `gate`, `unblock`, `at`) live alongside the stage strip in `assistant.todo_stages`. A delivery write updates the delivery record. Explicit runtime reports, verified provider observations, and recorded reviews can update the stage independently.
   Web to-do rows add "At PR · Blocked on '…' · Needs your approval" while open and `state` is `pr` / `merged` / `off`; Android to-do rows (when the Agent is neither working nor waiting for you) and details show the same line (`Todo.hold` in `core:domain`); iOS / Mac do not render it yet (optional field, old clients unaffected).
-- **The delivery hold follows the current wait**: the to-do and briefing combine the recorded delivery with current supervision and forge observations. An external park supplies its reason and puts the next step with someone else. A pending owner decision supplies its question. An answer, rework review or acceptance supersedes the previous approval, and a requested owner check remains available on its verification card. A ready PR resolves its draft approval, and a merge advances a PR hold to the deployment stage of work still to do. An independent owner decision stays actionable. The deploy check still uses the recorded delivery as evidence.
+- **The delivery hold follows the current wait**: the to-do and briefing combine the recorded delivery with current supervision and forge observations. An external park supplies its reason and puts the next step with someone else. A pending owner decision supplies its question. An answer, rework review or acceptance supersedes the previous approval, and a requested owner check remains available on its verification card. A verified merge can advance a PR hold to deployment. An independent owner decision stays actionable. The deploy check still uses the recorded delivery as evidence.
   Reopening a task leaves its previous decision in review history. A new judgment can renew the same approval after rework.
 - **Batch user approvals**: assistant live snapshot lists delivery blockers after each task; open tasks with `unblock = user` get a separate "Waiting for user approval to go live" group (oldest ten). On a supervised task an owner hold no review followed reads `unblock = supervisor` and is not in that group (#13191, `docs/assistant/agent-work.md` "Closeout").
   Assistant CLAUDE.md tells it to present these together in one message; after user approves in one reply, use `agent_send` to notify the corresponding Agents separately, rather than asking anew for every item.
@@ -670,7 +681,7 @@ keep the older report handling.
 - **Turning it on**: tell the assistant (`assistant.review_sample_percent` in `persona_settings`, confirmation card on the phone), or `PUT /api/v1/assistant` with `{"review_sample_percent": 20}`; `GET /api/v1/assistant` reports the share in effect. It applies from the next judgment.
 - **The judge's check**: below 100, the delivery judge of a supervised task with `done_when` also returns `checks` (per criterion, in order: `checkable`, `met`, `evidence`) and `delivery` (as in "Delivery", whether or not `done_needs_delivery` is on; it is not written to the to-do unless that setting is on). The hub matches the checks to the ledger's criteria by position. A check **passes** when every criterion is checkable, met, with evidence, and the delivery is `live`. A task without `done_when` never passes.
 - **Sampling**: the legacy share now controls only whether the judge adds its checks; no separate sampled subset is selected. Sampling never changes visibility or closure: passed, unsampled and failed checks all leave the task open as Delivered · awaiting review. This deliberately keeps a human-visible acceptance boundary even when the judge is confident.
-- **Historical rows**: accepted reviews `by: "judge"` from before #5732 remain valid history. No new review of that kind is written; reworked, reopened and first-round tasks all follow the same no-auto-close rule. `live` counts only when the judge itself says so, never on the Agent's delivery line alone; checks that do not come one per criterion with each criterion copied in its place count as not met.
+- **Historical rows**: accepted reviews `by: "judge"` from before #5732 remain valid history. No new review of that kind is written; reworked, reopened and first-round tasks all follow the same no-auto-close rule. Live delivery uses the saved facts on structured tasks and the judge's explicit field on legacy tasks. Checks that do not come one per criterion with each criterion copied in its place count as not met.
 - When the independent review (`supervise_autoreview.go`) starts for a task, it runs first and its result waits for `task_review`; the judge's check does not close it.
 
 ## Close a task's tab after acceptance
@@ -710,6 +721,12 @@ while a hub-completed task reopens on new work as described below.
 After a task dispatched from assistant chat (nonempty `origin`) completes—manually or automatically—its Agent stops running (with Agent tasks on, `docs/assistant/unified-entry.md` "Agent tasks", that includes the Agents started from an app or another chat, whose to-dos have an `origin` too):
 assistant checks every minute (`assistant/tasks_close.go`, reading hub's App-facing session list through `sessions.list`); once task completion, Agent inactivity and owner inactivity all reach 10 minutes (`taskCloseIdle`, measured from the latest of completion time, Agent activity, owner activity and when the pass first saw the Agent running), it asks node to stop it (`session.stop_if_idle` with `retire`, `node/retire.go`):
 the Agent process quits (Ctrl+C twice, up to three rounds, until the engine no longer shows the Agent in its pane) and **its terminal stays** unless the owner enabled `close_ended_terminals` (#10355): the guarded request then closes the idle Agent and its terminal, rechecking input and cancellation before the first interrupt and the final close. An already exited Agent may only lose its marked, idle Herdr shell, with the same final activity check. With the setting off, the tab keeps the shell the Agent ran in, ending with Claude's "Resume this session with: …". Stopping never closes it (#4754); the node closes the terminal itself only once it has sat unchanged for the grace period (#10111, `docs/integrations/engines.md` "Agents run in a terminal"); an Agent that does not quit is reported (`not_stopped`) and left running, never closed to make it go.
+
+An idle runtime-backed task session (such as Antigravity's) is released through the same opt-in path when it is
+exclusive to the task, declares `capabilities.close`, has no terminal, and is not an assistant conversation. The hub
+calls `closeEndedTerminal`, which asks the node for `session.retire` with `close_terminal`/`after_exit`; the node uses
+the runtime's own close and answers `closed`. It never falls back to `session.close`. An older node's refusal means
+"not closed" and leaves the session open; a runtime that declares a terminal stays refused.
 
 **Owner activity protects the conversation** (#6819): `task_review` acceptance/cancellation and automatic completion
 refuse to close an open task while the owner has viewed or messaged a still-linked Agent within ten minutes, or an
@@ -820,6 +837,28 @@ A done to-do, one with no Agent or queued start, and one intentionally waiting f
 
 The assistant's snapshot says it on the task's line, and a supervised task's supervisor gets the `orphaned` signal once (`docs/assistant/unified-entry.md`, "Supervision": the supervisor loop's signals). Clients that do not know the field show the to-do as before; showing it on the task card and row is each client's own work: the web (`docs/web/web.md`), Android (`docs/android/android.md`, "Closeout, decisions and tasks nobody works on") and the iOS app (`OrphanedLine`, `docs/apple/ios.md` "Closeout, orphaned tasks and answerable decisions (#3612, #3618, #3804)") do.
 
+## Restart auto-resume
+
+The Manager records an active checkpoint for each linked, supervised Agent when `todos_v2` or
+`assistant.restart_auto_resume` is enabled. It can read both the original single checkpoint and separate
+checkpoints for additional sessions. Recovery uses the recorded to-do, computer, session and interruption.
+
+- With `assistant.restart_auto_resume` on, the Manager can resume a session that the computer reports as
+  interrupted or stopped by a restart. It reports a missing session, ambiguous manager-restart evidence, or an
+  exhausted attempt budget to the task's supervisor.
+- With only `todos_v2` on, the Manager reports interruptions to the supervisor and spends no automatic attempts.
+- With both switches off, the recovery sweep is dormant and retains existing checkpoints.
+
+The opt-in remains off by default and is exposed through `GET/PUT /api/v1/assistant`
+(`{"restart_auto_resume": true}`). Recovery waits for the computer to report its inventory. It skips manual,
+inactive or user-stopped Agents and tasks that are concluded or waiting for review or owner input.
+
+The engine in `server/internal/assistant/todo/runtime/recovery.go` commits an `operation_id` before sending.
+A restarted Manager reuses that identity and checks the recipient's transcript for a matching receipt before
+sending again. A definite refusal spends no attempt. A confirmed or unconfirmed send counts once, with two
+attempts and a one-hour cooldown per session. Supervisor reports use the durable to-do Outbox. Resume instructions
+ask the Agent to verify the current workspace and delivery state before repeating work or any external action.
+
 ## Decision records
 
 A recorded owner decision that could not reach any Agent is handed to the assigned supervisor immediately through the
@@ -861,7 +900,7 @@ Something the owner raises in the main conversation and wants an answer to is a 
 - **Never closes on its own**: the hub's judge ("Automatic completion"), a review or cancellation, a failed start, `todo_complete` and `PATCH {"done": true}` (an app, an extension) all leave it open (the PATCH answers 409, the tool says to report instead). The store refuses each of them for `kind = concern`, and memory refuses a row that would close one without `done_by = reported`. Reopened (`PATCH {"done": false}`, `todo_reopen`), it needs another report; deleting it stays the owner's choice.
 - **Extensions**: `todo.changed` carries `kind: "concern"` (created, reopened, closed by its report), and each report is a `todo.decision` with `source: "reported"`, so a work-log extension can keep the concern in its record and show its answer.
 - `todo_list {kind: "concern"}` lists the open concerns; `todo_list` / `todo_get` mark them `concern`.
-- Clients: `kind` is on the to-do's JSON (left out for others), `done_by` `reported` on a closed one; clients that do not know them show it as a to-do. The SOP rule (an open concern sits in Working while a task of it runs, else in Other open, labelled Concern and not folded) is on the hub (`todo_triage.go`: never shelvable, so a leader's stuck report and the counts see it right) and the web (`web/src/lib/todo-triage.ts`, `web/src/views/Todos.tsx`): the shared fixtures cover it, an open concern keeps a row of its own, and every concern row has the existing neutral tag. iOS and Android follow in their own PRs (#3582), and are not claimed here. The secretary's prompt (P1, #3609) has the main conversation record a concern whenever the owner raises one, and report it only after telling the owner the outcome.
+- Clients: `kind` is on the to-do's JSON (left out for others), `done_by` `reported` on a closed one; clients that do not know them show it as a to-do. The SOP rule (an open concern sits in Working while a task of it runs, else in Other open, labelled Concern and not folded) is on the hub (`todo_triage.go`: never shelvable, so a leader's stuck report and the counts see it right) and the web (`web/src/lib/todo-triage.ts`, `web/src/views/Todos.tsx`): the shared fixtures cover it, an open concern keeps a row of its own, and every concern row has the existing neutral tag. iOS and Android follow in their own PRs (#3582), and are not claimed here. The secretary's prompt (P1, #3609) has the main conversation record a concern whenever the owner raises one, and report it only after telling the owner the outcome. When an open concern has no active Agent and either all of its real `part_of` children have completed (`assistant/todo_parent_closeout.go`, `sigParentCloseout`) or all of its directly bound delivery PRs have merged with no unfinished `part_of` children (`assistant/pr_merge_wake.go`, `sigPRMerged`), the hub emits a durable, idempotent wake to the main conversation (never the background supervisor) instructing it to independently verify the outcome and close the concern via `concern_report` in the same turn it answers the owner. A pending wake can cover both paths when its payload carries the same completed child set and merged direct PRs. The hub records the evidence from the confirmed delivery. A later merge or newly completed child remains eligible for a wake. The concern itself is never auto-closed.
 
 ## Questions nobody answered
 
@@ -904,10 +943,19 @@ completed-task retirement. Change feedback records a new work round before relay
 the old Pass can no longer complete that round. Failed delivery is shown as failed, not as successful rework.
 The same applies to the owner's next message from the task card or directly in its Agent chat. A recorded Pass
 interrupted by a hub restart is completed by the acceptance recovery sweep, not left waiting for a second Pass.
-An accepted review without `user_check` normally completes the task immediately. An open, owner-requested read-only
-task or a task linked to a group Inbox item needs an owner-facing result first. Use personal verification for a result
-or `needs_user` for a decision. A recorded owner option in the current decision round lets the supervisor accept.
-An internal read-only inspection without a group Inbox source can still close on supervisor review.
+An accepted review without `user_check` normally completes the task immediately. For an open, owner-requested
+read-only task, the hub finds the exact visible final reply to a dedicated result wake in the originating
+conversation. The wake names the task's current work by its Agent turn receipt. During a supervision turn in the
+originating conversation, the supervisor can put the result in `reason`
+or `note`. The hub promotes the turn and stores the result as an informational conversation notice in the same
+transaction as the review and closure. This also works for older wakes and for supervision rounds covering
+several tasks.
+The notice has no acknowledgement button. Matter-level reporting is tracked in #14415.
+
+Group Inbox tasks still require owner review. Use `user_check: true` for personal verification and `needs_user` for
+a decision. An open personal check or unanswered decision stays in Needs you even after a visible reply. A recorded
+owner option in the current decision round lets the supervisor accept. Internal read-only inspections without a
+group Inbox source can close on supervisor review.
 
 (#2056, `assistant/todo_ask.go`.) A to-do whose result waits for the owner carries that ask on itself, so the apps can show it in the to-do list and take it with one tap, not only the briefing and the Lark card.
 
@@ -919,7 +967,7 @@ An internal read-only inspection without a group Inbox source can still close on
 
   ```jsonc
   {"aps": {"alert": {"title": "Conclusion: <task>", "subtitle": "Persona", "body": "🤔 Needs your decision: <reason>\nRecommended: <option>"},
-           "sound": "default", "thread-id": "<origin conversation>", "category": "TODO_DECIDE", "interruption-level": "time-sensitive"},
+           "sound": "default", "thread-id": "<origin conversation>", "category": "TODO_DECIDE", "interruption-level": "active"},
    "machine_id": "<the assistant's machine>", "session_id": "<origin conversation>", "todo_id": "<to-do id>",
    "todo": {"id": "<to-do id>", "asked_at": "<RFC 3339, the round>", "recommend": "<option>", "manager": "<manager id>",
             "ask": "todo:decision@<asked_at>", "lockscreen": "answer", "options": ["<option>", "<option>"]}}
@@ -937,6 +985,11 @@ An internal read-only inspection without a group Inbox source can still close on
 When recovery needs the owner’s terminal Resume, give that instruction in the decision reason. Offer choices the supervisor can carry out. When the hub refuses a supervisor’s resume, that supervisor’s next interactive decision on the task can link the affected Agent’s terminal. Automated inbox forwarding, PR updates and scheduled checks do not supply or claim that link. The web card opens it for the owner to resume the session. Mentioning a terminal in the reason does not create a link.
 
 (#3804, `assistant/decision.go`.) A supervised task reviewed `needs_user` used to reach the owner as a title and "waiting for your decision", often for a task they had not started themselves. Now only a decision reaches them, it stands on its own, and it never rots.
+
+The Web Decision Queue groups open, answerable decisions with options. `POST /api/v1/todos/decisions/batch` accepts
+`expected_asked_at` from the displayed ask and `expected_ask_id` from its to-do view. Each is optional. An expectation
+from an earlier question yields a 409 for that item and the other items are processed. Older clients that omit both
+continue to answer the question waiting at submission.
 
 - **Ask in main chat** ([#14880](https://github.com/nwverse/persona/issues/14880), Web) lets the owner ask about a pending task review decision from Needs you, the linked Agent page, or a direction's tray. It opens the owning assistant's main chat and attaches a removable quote to the existing composer. Direction cards also go to main, where the owner can discuss decisions escalated from different directions. The quote carries the task title and to-do ID, the question, each option and its consequences, the recommendation, and context asking Persona to leave the decision open. The owner can keep typing in the same draft. Sending uses the chat outbox and leaves the round and its deadline in place. **Other…** still routes a free-text answer to the task.
 
@@ -1011,20 +1064,36 @@ originating to-do end the old wait. Owner decisions and acceptance keep their ex
 
 ## Multi-issue investigation reports
 
-Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. A worker can also
-declare actionable findings with `report_to_supervisor.findings` on a done or blocked report. Each finding has a stable
-`id`, a short `summary`, a concrete `next` action, and a `source` such as a report section. Use `findings: []` when the
-current report adds no findings. Earlier findings stay on the task until they are accounted for.
+Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. Only that explicit
+opt-in accepts `report_to_supervisor.findings`: an ordinary task refuses non-empty findings and ignores `findings: []`,
+so incidental report fields cannot create a findings gate. Each finding has a stable `id`, a short `summary`, a
+concrete `next` action, and a `source` such as a report section. On an opted-in task, `findings: []` records a report
+with no new findings. Earlier findings stay on the task until they are accounted for.
 
-The supervisor reads the list using `task_review` with `verdict: "findings"`. Submit the displayed version in
-`findings_review` and record dispositions by ID. This confirms the current report without moving the task. A follow-up
-must be an independent, open supervised to-do with the finding's exact `next` action in its `done_when`. A single finding
-may remain on the parked task when its `wait_target` matches the validated external park evidence. Resolved findings carry
-`done_evidence` backed by a supervisor check for that exact next action in the current `done_when`. Submit the same evidence in `checks` with the findings review if the check is new. For a decision that only the owner can make, use `needs_user` on the open parent or an independently
-tracked follow-up. An owner's explicit drop can be recorded in the to-do's decision history as question
-`Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by `owner_drop_decision_id`.
+The supervisor reads the list using `task_review` with `verdict: "findings"`. `todo_get` prints each decision's ID so a
+supervisor can reference it. Submit the displayed version in `findings_review` and record dispositions by ID. This
+confirms the current report without moving the task. A follow-up may use the legacy single `follow_up_todo_id`, or
+`follow_up_todo_ids` for a split; the two are mutually exclusive. Every receiver must be an independent supervised to-do,
+open or already completed, and explicitly bound to the finding by `part_of` equal to the investigation, the exact
+`next` action in its `done_when`, or an explicit copy of that action in its title or notes. This allows a receiver in
+another direction or under another supervisor to use its own criteria without making unrelated to-dos count. A single
+finding may remain on the parked task when its `wait_target` matches the validated external park evidence.
 
-Manual and automatic parking, final acceptance, owner Pass and other completion paths check the current report. A
+`done_evidence` is recorded directly as a supervisor check once the finding's exact `next` action is in the task's
+current `done_when`; the same evidence does not also need a byte-identical `checks` entry. If the action is not in
+`done_when`, the review names `task_scope` as the fix, unless a completed bound follow-up already proves it. A
+contradictory `checks` entry with `met: false` for that action refuses the findings review.
+
+For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on
+that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
+answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
+as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
+`owner_drop_decision_id`. An authenticated owner app answering that card through `/accept`, the to-do ask route or the
+batch route mints the required owner provenance; `task_decided`, extensions, automatic defaults and unverified callers
+do not. Finding-drop answers are never forwarded to the worker Agent: the decision is recorded for the supervisor, the
+card says so, and an immediate handoff carries its ID and chosen option.
+
+Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
 new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current
 supervisor can review that exact recorded version with the same disposition checks, or cancel the investigation with
 `task_review` and keep the report as history. A follow-up with an outstanding finding stays open until the exact
@@ -1057,7 +1126,7 @@ The existing ready `merge_review` path still gates terminal wakes on the task's 
 - **Mechanical waits**: a mechanical wait without source evidence is no longer automatically parked; its signal remains visible to the supervisor for ordinary review. This does not change native future-wake deferral or merged-delivery advancement. Outside the supported typed bindings, the recorded wake condition is descriptive, not an event adapter. No UI, status-only, outbox or supervision-authority behavior is added here.
 - **What parked means**: the to-do stays open with `supervision.state: "parked"` and `supervision.parked: {reason, until, waiting_on, count, evidence?}`. It is not a new owner question: no `ask`, push or conclusion card, and it is not filed under Waiting on you just because it is parked. The exception is an `external_event` with a verified `interaction_id`: its already-pending interaction appears once in the usual Needs you flow while it remains actionable, without creating a new ask or changing the park ledger. While parked, its supervisor gets no `stalled`, `no_progress`, `idle`, `unjudged`, `orphaned`, `overdue`, `undecidable` or no-progress `check` signal, and the manager does not send the Agent its own follow-up. At `until`, a `parked_due` message returns the task and its recorded decisions to its supervisor; the task remains parked until the supervisor acts. Delivery is not handling: when the park is still the latest review an hour after the reminder (the supervisor's turn ended on a model API error such as a 429, or the message never reached its context), `parked_due` is told again under a numbered key and says it is a resend, at most three times per park (#14048, `parkedDueResendAfter`, `maxParkedDueResends`).
 - **Typed waiting reason (`wait`, #16168)**: whenever a to-do is projected into `waiting` (parked, open PR, usage limit, run waiting on another Agent or external event, rolled-up waiting step, or `todos_v2` active blocker), `GET /api/v1/todos` and `GET /api/v1/todos/{id}` emit a strongly-typed `wait` (`TodoWait`, `schema/wire/todo-wait.schema.json`, pinned by `spec/fixtures/todo-wait/`) naming `kind` (`TodoWaitKind`), `waiting_on`, `reason`, `wake_condition`, `wake_at`, `until`, `since`, `url`, `handoff_todo_id`, `contact`, `pr_blockers`, and `step`. Every timestamp is absolute RFC 3339 UTC so ETags stay stable. Non-waiting rows omit `wait`, and clients render `wait` directly without deriving waiting state themselves.
-- **Leaving**: any Agent turn ends the parking, drops a still-pending `parked_due`, and returns the task to in progress (or `rework` when rounds were used). There is no status-only exception in this change. Any other review ends parking; a closed to-do is not parked.
+- **Leaving**: an Agent turn normally ends parking and returns the task to in progress or rework. With a native Cron/Loop, a scheduled round that reports no change keeps the existing deadline and repark count. Once at least six consecutive completed rounds of the same schedule report no change over at least three hours, the hub sends the supervisor one `loop_noop` signal for that streak. A changed result, an ordinary completed turn, or a different schedule starts a new count. The reminder leaves the park in place and the original `parked_due` still applies. A closed to-do is not parked.
 - **Owner decision wake** (#8044): an owner's recorded decision ends a park waiting on `someone_else`, and still ends a legacy `owner_priority` park or its reconciled `needs_user` wait, even without an Agent turn. The supervisor receives one `park_decided` with the decision so it can resume, review or close. A decision before a later park does not end that newer park. The decision is stored before the ledger is touched, so a failed ledger write does not fail the decision request; it is logged and the watch recovers within 30 seconds. A later review or re-park does not drop an already queued `park_decided`; only `accepted` or `cancelled` does, and a decision from before a newer park does not end it. The ledger records the decision and whether supervision carried it across restarts. Agent notes, routed-card answers by the supervisor, deadline defaults and outcome records are not the owner's decision; decisions do not end `external_event` or `date` parks.
 - **Not a place to forget things**: `count` is consecutive parks without an Agent turn; three re-parks are allowed, and the next is refused. An Agent turn or an owner's decision that ends the park resets the count.
 - **Legacy owner visibility**: the watch moves an open, current `owner_priority` park to the existing `needs_user` state, so Needs you includes it before its old `until`. It preserves the actual review, reason, timestamps, history, supervisor and independent owner-wait record; it creates no question, recommendation, option, deadline, consent or Agent instruction. The existing `undecidable` signal asks the current supervisor once to restate a complete question, without the modern question-write settle delay or treating an older Ask as the current question. Fresh `task_review needs_user` admission remains strict. A real owner decision stored after that park wins over reconciliation and is retried after a failed write; a failed decision lookup postpones migration rather than guessing that nothing was answered. Older decision cards are stale while the latest review is that legacy park: neither clicking an old recommendation nor its automatic default can answer the new owner wait. Deadline reminders are also skipped without changing the old Ask. This lasts until a real newer review replaces the legacy marker; non-decision verification asks remain unaffected. Other external/date parks, closed tasks and newer reviews are untouched; no historical card or decision is replayed.
@@ -1168,6 +1237,36 @@ checkable and the request must actually have been sent; drafts and unknown sends
 
 ### Replies in the thread
 
+(#9763) **Other participants' follow-ups** use a read-only observation path (`assistant/topic_followup.go`). An open to-do's existing Feishu topic binding is watched through the configured,
+enabled built-in lark-cli connector, independently of parking, the named-person wait, Inbox AI processing, and
+`assistant.inbox_signals`. A human text/post message can notify its current Agent and supervisor; it is third-party
+context, never owner consent, task acceptance, or an automatic outward reply. Own-account, app/bot, forwarded,
+deleted, unsupported and unrelated-topic messages are excluded. Another participant's follow-up does not satisfy
+the named person's parking receipt. The Agent's subsequent turn follows the existing task/parking lifecycle.
+
+- Observation reuses the named-reply reader's provider identity, exact chat/topic proof, timestamp intervals and
+  read-only pagination helpers. The minute source pass visits at most four topics, oldest attempted first, with
+  eight seconds per read and a thirty-second read context; each source reads at most four newest-first pages of fifty,
+  stopping once it reaches the checkpoint. This is bounded polling, not a push subscription, complete history scan,
+  or fixed-latency guarantee. Source I/O never runs on task-list or snapshot requests.
+- `todos.thread.followups` is internal JSON, not part of the public `TodoThread` response or accepted binding input.
+  New bindings start at the recorded bind time. A legacy binding without a trustworthy cutoff establishes one on
+  its first successful observation without replaying earlier messages. If a checkpoint has a timestamp but no
+  recorded IDs, its first successful read records the IDs already visible at that timestamp. Subsequent reads can
+  deliver newly visible IDs at the same timestamp. The checked app/account identity is retained
+  across restarts; changing the configured identity does not silently retarget an existing watch. Unbind/rebind
+  explicitly starts a new observation. Incomplete or coarse ordering that cannot prove activity after binding is ignored.
+- A bounded timestamp/ID checkpoint and one pending source receipt coalesce activity into the newest topic context.
+  Commit the receipt before dispatch and keep it until both paths acknowledge it.
+  Use the existing task input and supervisor digest paths; choose the current Agent
+  and revalidate the current open task, binding and queued copy. Closed/rebound tasks drop stale work. A binding CAS
+  prevents a read or retry from overwriting a newer binding/checkpoint; observation does not update `todo.updated_at`.
+- The supervisor copy distinguishes a successful Agent send from a retryable failure or missing Agent. The observer leaves stopped and unreachable Agents pending for retry.
+  The receipt survives failed writes and reconstruction.
+  Repeated polls do not resend an acknowledged Agent notification. A crash after a transport accepted a message but
+  before its receipt/acknowledgment was committed can still retry: this is at-least-once, not exactly-once delivery,
+  execution, or #6206's separate general delivery/outbox redesign. No owner push or external message is sent here.
+
 (#5279, step 3.) The bot routes group messages by their topic (`modules/lark/thread.go`). It skips private-chat commands, card answers and the current target. The hub hands the assistant only the owner's messages in a topic of a group chat the owner opted in (`docs/extensions/bots.md` ("Topic group chats")); the assistant's own rule here is the second line of defense.
 
 **Using it in Lark**: (1) in the Open Platform console give the bot `im:message.group_at_msg:readonly` (every message then has to @ the bot) or `im:message.group_msg` (all messages in the group, needs the admin's review), and add the bot to a group chat with you; (2) send `/topics` in that group, the bot answers that it is on; (3) to track work from an unbound topic, send `/todo` followed by what you want done; (4) what you write in the topic is a decision of the to-do and goes to its Agent, and the answer, the progress card and the Agent's questions and permission requests come back into the same topic, where the buttons (Stop included) work for you alone. `/topics off` turns the group off.
@@ -1244,7 +1343,7 @@ Step 3 of the three-loop process (#2820): Agent conclusions automatically settle
 - **Knowledge base**: the to-do's own project when it has one ("Project" below); otherwise (or when that project is gone) the project for each Agent working directory (`kb.Engine.ProjectsForWork`: first registered code `dirs`; if none match, match directory name to projects with no registered code dirs by name/slug/alias, never name-match projects with registered dirs),
   append `结论：<conclusion> <at most two links>` ("Conclusion: …") to `log.md` (at most 200 characters per line: keep links whole, truncate conclusion to remaining space), source `待办 · <title>` ("To-do · <title>", remove ` · ` from title, at most 60 characters), one line per project. Not limited by `kb.agent_turn`'s one-per-Agent-per-30-minutes rule. If knowledge base not open, retry once after 30 seconds; otherwise only record decisions. A to-do that may hold the health space's words gets no line, and one whose conversations cannot be told yet gets it only once they are told outside the space (#10941, `docs/extensions/extensions.md` "Never shown to extensions").
 - **Project summary rewrite**: the existing `kb.project` refresh independently reads at most 5 outcomes, 5 effective decisions and 3 pitfalls from `memory.jsonl`, newest first by kind, alongside the old summary, latest 40 timeline entries and related chats. Its fixed **Decisions and reasons** section preserves each decision's reason, result matched by durable record ID, source time and verification without merging conflicting IDs or inventing missing fields. The bounded records participate in freshness and the frozen-input commit guard. Projects with no usable `memory.jsonl` keep their previous summary input and need no migration; dispatch behavior and explicit-direction ownership remain unchanged.
-- **Project context at dispatch**: for a new Agent, ownership is the to-do's live explicit `Project`, then the live project of its unique current direction through `Supervision.Supervisor` (unwrapping a task leader with `leaderAbove`), and only then the target directory's projects as above. `task_spawn` carries the same `TodoID`, explicit `Project` and raw supervisor source into its child, so a child working in another project's directory still reads and writes its assigned direction. Work-trust machines receive none of this personal context.
+- **Project context at dispatch**: for a new Agent, ownership is the to-do's live explicit `Project`, then the live project of its unique current direction through `Supervision.Supervisor` (unwrapping a task leader with `leaderAbove`), and only then the target directory's projects as above. `task_spawn` carries the same `TodoID`, explicit `Project` and raw supervisor source into its child, so a child working in another project's directory still reads and writes its assigned direction.
   With usable `memory.jsonl`, the first prompt has three fixed sections (`server/internal/prompts/todo/project_memory.md`): bounded `summary.md` (1500 runes for a short project, 2500 for a long direction; `OneLine` only when the summary is absent or empty), the latest 5 outcome records, then the latest 5 effective decisions with reasons and at most 3 pitfalls. Newest-first selection is per kind, not one shared JSONL tail limit. Only explicit `supersedes_id` removes an old decision; different IDs with contradictory choices all remain with their timestamps. `agent_reported` records are visibly marked as not supervisor-accepted; legacy M1 outcome rows with an inline decision remain readable without inventing a timestamp. Extension `project_context` blocks follow the pitfalls.
   Without a usable `memory.jsonl`, the old project keeps the existing `OneLine` plus latest 5 `待办 ·` conclusions from `log.md` and the original `server/internal/prompts/todo/project.md` rendering; dispatch does not create or migrate the file. At most two project blocks appear. Extension contributions are enough to render a block, as before. Send unchanged without project, nothing to say, or knowledge base closed.
   - Assistant `task_plan` (`startTaskAgent`, retry includes decisions too), `agent_start`: prepend directly; tab names still use original title/prompt. Their optional `skip_project_memory` is false by default; true omits the direction notes, project block, lessons and extension project context for that start only. `task_plan` saves it on the task so queueing, retries and reloads retain it. The assignment, criteria, to-do decisions and framework rules are unchanged.
@@ -1312,7 +1411,7 @@ them.
   holds the fresh lessons, the most repeated first and then the most recently taught. At most 2 of one kind, 5 in all and
   1,200 characters, each with its kind, `seen` and last date. A lesson not taught again for 90 days is left out. The block
   says the lessons were learned from accepted tasks and that the task's own instructions win where they differ. The
-  starts are the same as for the project context ("Record conclusions on completion" above), and work machines get none.
+  starts are the same as for the project context ("Record conclusions on completion" above).
 - **Seen and changed by the owner**: the project's page in Knowledge on the web lists them, with the kind, the text,
   how many times, the last time, the newest source task and whether it is still handed out, and offers Edit and Delete
   (Delete asks first). Its routes are in `docs/protocol/protocol.md` "Project lessons", for the owner's apps only.
@@ -1452,9 +1551,39 @@ An owner can set `{"require_accepted_after":true}` on the root to-do with `POST 
 
 An approved start is remembered across manager restarts and rechecked by the task queue (normally within a minute). After it clears prerequisites, normal capacity checks still apply. A waiting start checks the prerequisites it was approved with as well as any new links; removing a link or turning enforcement off does not waive that approval's prerequisites. To release work with revised prerequisites, cancel the old start and approve a new plan. If the manager loses confirmation of a launch, it does not send it a second time automatically: check the computer. This version does not support direct Retry or a `continues` handoff for gated starts; after a definitive failure, make a new plan on the same to-do and approve it.
 
-The manager uses the same prerequisite verdict for the to-do view, dependency wakes, the task queues, and the final launch check. A stored `after` mirror follows the live dependency, including reopening. Plain legacy `after` links still notify the supervisor and gate existing workspace queues. If a blocker read fails, the task stays queued for another check. Turning off To-dos v2 keeps an already approved PR wait in force until the existing blocker clears.
+The manager uses the saved prerequisite graph for to-do views, wake delivery, queues and launch checks.
+A legacy `after` write creates or replaces `todo_done` bindings in the same transaction. The `after_ids` column
+remains the v1 read projection. Approved `blocked_by_pr` input creates `pr_merged` bindings. An upgrade imports
+existing bindings and legacy inputs once. Saved stage and contract names remain context. Plain legacy `after`
+edges stay advisory for ordinary v1 starts and remain enforced for existing workspace and request queues.
+Turning off To-dos v2 keeps approved prerequisite and PR waits in force.
 
-External PR observations run separately from the supervision tick and reuse recent results. A failed lookup backs off and leaves the blocker in place. The merge train tracks each PR by its canonical URL within its repository's queue. An observed conflict records a wait and can notify the supervisor. The rebase failure count tracks explicit attempt results.
+A repeat that matches an existing to-do reports a conflict when that to-do lacks a requested binding. An active
+edge is satisfied by a current fact observed at or after the edge's creation. A PR wait requires an observed merge.
+A manual wait can be confirmed with `POST /api/v1/todos/{id}/blockers/{blockerId}/satisfy`. The v1 API still accepts
+and emits `external_pr` for PR bindings and `resolved` for the satisfied state. An explicit removal cancels an active edge. When a closed upstream to-do
+reopens, a satisfied edge for a downstream to-do that has yet to start returns to active with a new epoch.
+Satisfaction commits its wake receipt with the edge. After commit or after restart, the manager rechecks the
+receipt and hands it to the supervision outbox. A stale observation or an old receipt cannot settle the new epoch.
+
+Split, merge and reorganize use the same relation command. The operation keeps unrelated bindings in place and
+specifies which edges to retarget or cancel. Split children store `split_from`. A merged source stores
+`merged_into` and closes with the same reason through the lifecycle state machine. Its original notes and review
+history remain available. To-do creation and reassignment store direction ownership in `direction_id`. Older
+rows with unset ownership retain their previous attribution. Moving a to-do in the hierarchy leaves its saved
+direction and execution dependencies in place. Critical-path ranking follows active to-do prerequisite edges.
+
+Supervisors judge the meaning of review notes and Agent closeouts. The manager checks explicit criteria, owner decisions, required delivery proof and linked deferred work using their saved records.
+
+Under To-dos v2, a bound target with no active or merged delivery PR contributes to `target_count` and keeps its `missing_pr` state when it holds the gate. The gate then omits `blocking_repo` and `blocking_pr`, and the binding alone leaves the task in its original list section. Gates held by an active delivery PR report the review, CI or merge state with the responsible repository and PR. Reference repositories contribute only to `reference_count` (#17937). The same delivery PR membership and observations decide a merge-based unlock. Each target needs a merged delivery PR and all its remaining delivery PRs must be merged. A green and approved open PR can make the repository ready for merge while dependents still wait for the merge itself.
+
+An internal prerequisite in `active_blockers` carries its current `target_title` and optional `target_status` (`open`, `done` or `cancelled`). The original `target_ref` remains the edge reference. Two or more open to-dos waiting on the same prerequisite share a `shared_blockers` entry of kind `todo` with its title as `label` and its `target_todo_id` and `target_status` when available. A missing or inaccessible target has a localized label and no status or navigation link. A prerequisite-driven `wait` uses the linked to-do kind `todo_handoff` with the target title in `waiting_on`. Multiple blocker edges to the same prerequisite count as one wait (#17937).
+
+External PR observations run separately from the supervision tick and reuse recent results. Source observation time
+orders the facts. The manager refreshes a merge observation that predates a new wait. A failed lookup backs off and leaves the blocker in place. The merge queue rebuilds its order
+from saved PR observations and conflict blockers. When the head merges, closes or is dismissed, the next queued task
+receives a supervision wake. The PR sweep can recover that wake after a restart. Agents decide how to resolve
+conflicts. Write-scope advisories use the current saved plan bindings for open tasks.
 
 ## The assistant's todo tools
 
@@ -1523,7 +1652,27 @@ Only the main conversation and the ones acting for it (the background supervisor
 ## Design trade-offs and reasons
 
 1. **Not another Lark Tasks or Reminders**: Persona to-dos drive and track Agent workflows, focusing on which Agents share one task and their progress, not complex subtasks, deadlines, priority trees, calendar reminders or multi-party collaboration. The Reminders import (#4009) keeps to that: one way, title, notes and due date only, so a to-do started in Reminders can be handed to an Agent without retyping it; lists, subtasks, sharing and completion stay in Reminders.
-2. **No stored state**: overall state derives entirely from linked Agents' live runtime states (questioning, working, finished unread, etc.). Agent state changes frequently; derivation avoids dual-write consistency problems and large synchronization overhead.
+2. **Lifecycle, execution, and live activity.** The manager stores the lifecycle and execution state as separate
+   values (#18463). The lifecycle says whether the owner can return to the to-do, acknowledge a delivery, or see how it
+   ended. Execution keeps the current attempt, review, or wait. The state machine maps these values to display sections
+   and checks the relevant round and repository revision before accepting a transition. Live Agent activity still comes
+   from the linked sessions.
+
+   Lifecycle actions and execution writes go through the state store for either value of `todos_v2`. It writes the
+   legacy completion, Someday, and receipt fields in the same transaction as the canonical values and supervision
+   ledger. Older managers and v1 clients read those fields during the rollout. The state store compares each axis
+   with its legacy source facts so one legacy edit can supersede the affected axis. Existing rows keep their data.
+   A reviewed or automatically completed row is delivered until its seen receipt covers that completion. A launch
+   failure is open with execution state `start_failed`. The v1 failure timestamp remains in the legacy `done_at` field.
+
+   Dispatch results carry their run epoch. Saved queue entries, completion judgments and direct-start receipts keep
+   that epoch across restarts. A late session with a creation ID can join its original attempt. A newer attempt
+   discards the old queue entry and rejects the late session or judgment. Decision replies carry the exact ask ID.
+
+   Delivery verification reads the repository links and their revision together. Acceptance checks that revision,
+   the stage's PR references and the brief's completion mode in the closure transaction. A change to any checked
+   input calls for fresh verification. When acceptance is deferred to the owner's Pass, the saved review carries
+   the same evidence. Supervision writes compare the version of the ledger the manager read before changing it.
 3. **One active to-do**: `UNIQUE (machine_id, session_id) WHERE released_at IS NULL` ensures each Agent serves only one current to-do at a time. Assigning other work automatically marks the previous task "Previously involved", keeping context and execution goal clear.
 4. **Delivery is not acceptance**: chat-dispatched tasks have explicit requirements and deliverables, so the judge can provide a useful delivery assessment without burdening the owner with progress interpretation. It cannot know whether the result should be accepted and disappear, however, and a wrong close hides work. Since #5732 `done` therefore leaves the task visible for the main conversation's `task_review accepted`; only that review or explicit user completion closes it. This is intentionally different from the legacy model-judged automatic completion.
 5. **A continuation is the same task**: `continues` reuses the original to-do and its immutable brief. At Start, stop and release prior Agents and reopen the to-do in place if closed; planning does not mutate a running Agent or closed task. A failed or unauthorized takeover must not create another to-do; an unreachable prior Agent and legacy open successor duplicates are refused. Plain `todo_id` remains limited to an open to-do without live Agents.
@@ -1611,7 +1760,9 @@ never masquerade as an empty set.
 
 `todo_repositories_get`, `todo_repositories_set`, `todo_repository_links_set` and
 `todo_repository_links_add` expose the same manager-owned store. `todo_get` includes
-its canonical associations. The additive tool accepts `{id, links: [{url, title}]}`
+its canonical associations. Both read tools show each link's `delivery` or `reference`
+role explicitly, including older saved links whose role field was omitted.
+The additive tool accepts `{id, links: [{url, title}]}`
 with full source titles, or legacy `{id, urls}` (one to 50 exact issue/PR URLs in
 total), infers repository groups offline (an address on a host a provider
 extension claims is read by that extension) and needs no preconfigured catalog.
@@ -1643,31 +1794,35 @@ and edit that Todo without silently discarding associations. Writes retain the
 existing outbound confirmation rule for health conversations.
 
 Existing `pr_url` / `prs` references are imported once before the first interactive
-association read or edit. During a meeting turn, `todo_get` and
+association read or edit. New links from this historical import carry the `reference`
+role. Existing saved delivery bindings retain their role. During a meeting turn, `todo_get` and
 `todo_repositories_get` read only saved associations: they never import links or
 write association data, revisions or receipts. An ordinary user turn retains the
-historical import behavior. PR URLs in progress reports, closeouts and structured
-work artifacts are candidates, not ownership evidence. Automatic imports require
+historical import behavior. The ownership check validates PR URLs from progress
+reports, closeouts and structured work artifacts. Automatic imports require
 a successful native PR-create tool outcome after the Agent's task link, or a node
 read of its actual checkout: the published PR head branch and commit must match,
 and its author must be the node's signed-in account (or a successful native push
 must name that branch). A deployment or review report mentioning another task's
 PRs does not claim them, even when every Agent uses the same account.
 Missing node identity, an older node or an unpublished head leaves the link unclaimed.
-An automatic import also skips any PR already associated with another open to-do;
-that exclusion is transactional across concurrent reports. Explicit user/Agent
-association tools remain the deliberate way to share a reference. Rejected PRs
-cannot enter legacy `pr_url` / PR history through stage updates.
+An automatic import also skips a PR already bound as delivery on another open to-do.
+That exclusion is transactional across concurrent reports. Reference links remain
+available on multiple to-dos and do not affect delivery claims, polling, or merge wakes.
+An explicitly enrolled external PR wait still follows its own event source. Incidental
+PR mentions stay in the report, and users or Agents can save a reference through
+the association tools. Rejected PRs cannot enter legacy stage PR history through reports.
 If a conflicting link is already saved on both open to-dos, the automatic claim
 fails without deleting either association or treating the old duplicate as accepted.
 Persisted work artifacts retry the same ownership check without requiring a live
 transcript subscription. Turns predating that Agent's task link, retired turns and
 released or dismissed Agents contribute nothing.
 An association-store failure leaves the saved artifacts retryable on the next Inbox
-linking pass, including after a manager restart. The deterministic Inbox linker
-reads these saved links as well as legacy task references, so a comment or review
-on any linked PR can return to the existing task Agent even when `pr_url` names
-another PR. Ambiguous or closed tasks are not selected.
+linking pass, including after a manager restart. The deterministic Inbox linker reads
+saved delivery bindings and legacy stage PRs. Comments and reviews can return to
+the existing task Agent even when `pr_url` names another delivery PR. Notes and
+titles can still match issues by number within the task's repository. Ambiguous
+matches remain unlinked by the deterministic pass.
 
 The manager stores delivery provenance with each saved link (#17792). An
 explicit delivery binding stays authoritative even if the stage names the same
@@ -1923,6 +2078,12 @@ Windows an interrupted in-flight command remains `operation_unknown` because the
 implementation cannot prove its child stopped; normal completed-command restart recovery is supported.
 No native Windows execution is claimed by a cross-build.
 
+Failed fetches reclaim temporary pack and index files and abandoned receive directories in the
+workspace's owned private bare repository. Preparation retries repeat the sweep under the same locks
+to recover after a crash. The sweep is best effort and defers while a command or tracked worktree
+user is active. It checks the directory identity and confines deletion to temporary receive paths
+without following symlinks.
+
 Cleanup uses the existing worktree rules. Running Agents and use claims prevent removal, uncommitted
 changes require force, and deleting an unmerged task branch requires force. Default cleanup retains
 the branch and its Git objects. A branch that already existed when a local worktree was prepared is
@@ -1995,24 +2156,47 @@ association leaves the task’s launch choice and delivery progress in place.
 ### Managed bare repository mirrors
 
 Developers who work repeatedly across large or multi-repository codebases on a
-connected computer can opt into per-`(machine, repo_id)` managed bare mirrors
+connected computer reuse per-`(machine, repo_id)` managed bare mirrors
 stored under the Node's protected `~/.persona/repos/<repo_id>.git` directory.
 Mirrors are strictly isolated from user-managed checkouts (`~/workspace/*`);
 Persona never runs `git pull` on user-created working directories and never
 stores Git credentials in the Hub database, reusing only the target machine's
 local Git/SSH/`gh` authentication.
 
-Defaults remain conservative: `enabled` is `false` and `auto_sync` is `false`
-for every `(machine, repo_id)` pair, producing zero background network or disk
-activity until explicitly enabled.
+A backend workspace creates a mirror on demand for a registered remote
+repository. The Manager enrolls the pair with `enabled=true` and
+`auto_sync=false`, so enrollment schedules no background fetches. Set
+`enabled=false` to prepare workspaces directly from the remote. Deleting the
+configuration lets the next workspace prepare enroll the pair again.
+
+Automatic task starts allow the mirror RPC budget for each repository and
+reserve time for the direct workspace prepare, acquisition, and Agent launch.
+If a mirror times out, preparation can still fetch directly from the remote.
+The Hub gives manual mirror sync and workspace prepare requests time to finish
+those operations.
+
+Each Node lets two network Git commands run at a time across direct workspace
+preparation and managed mirror sync. Commands for the same normalized clone
+URL take turns, even if they target separate bare stores. The key ignores
+userinfo, scheme and host casing, and trailing `.git` and slashes. Git uses
+the stored clone URL for authentication and transport. Local mirror copies,
+ref reads, and worktree creation can proceed while both network slots are busy.
+
+The preparation deadline and the mirror flight's ten-minute deadline include
+queue time. The Git command gets its own budget after admission, capped by the
+remaining outer budget. A deadline while waiting for or running a workspace
+source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
 
 - **Node RPCs (`server/internal/node/repo_mirror.go`, registered via `nodeRPC`)**:
   - `repo.mirror.ensure`: initializes `~/.persona/repos/<repo_id>.git` as a bare
     mirror if missing, or refreshes it with `git fetch --prune --tags` when
     older than the requested TTL (default 5 minutes, overridable with
-    `ttl_seconds` or `force: true`). Per-repository single-flight locking
-    coalesces concurrent calls cleanly, with bounded timeouts, empty hooks
-    (`core.hooksPath`), and symlink/path guards (`~/.persona/repos` is also
+    `ttl_seconds` or `force: true`). A cold network Git command gets up to
+    10 minutes and an incremental one gets up to 2 minutes within the shared
+    flight deadline. The Manager gives the RPC 11 minutes, including time to
+    return the result. Per-repository single-flight
+    locking coalesces concurrent calls. Git runs with empty hooks
+    (`core.hooksPath`) and symlink/path guards (`~/.persona/repos` is also
     protected from remote file-browsing APIs in `server/internal/node/pathguard.go`).
   - `repo.mirror.status`: reports one mirror or lists all mirrors with
     `default_ref`, `head_commit`, `last_synced_at` and recursive `disk_bytes`.
@@ -2034,22 +2218,25 @@ activity until explicitly enabled.
     `DELETE /api/v1/assistant/repositories/{id}/mirrors/{machine_id}`.
 - **Backend workspace preparation integration**:
   - During `PrepareBackendWorkspace` (including `task_plan` `workspace.backend`
-    and `workspace.container`), the Manager refreshes any enabled mirrors for
-    the target machine within TTL and passes `mirror_repos` in
-    `task.workspace.prepare`.
+    and `workspace.container`), the Manager enrolls eligible repositories
+    without a saved setting, refreshes enabled mirrors within TTL, and passes
+    `mirror_repos` for ready mirrors in `task.workspace.prepare`.
   - The Node populates each task workspace's private bare repository locally
     from `~/.persona/repos/<repo_id>.git` (with zero `objects/info/alternates`
     dependencies and keeping `remote.origin.url` pointing at the real upstream
     URL), force-refreshing once if a requested ref was pushed within the TTL
-    window, and falling back cleanly to the direct remote path whenever no
-    mirror is enabled, an older Node lacks `repo.mirror.ensure`, or a ref is
-    unavailable in the mirror.
+    window, and falling back to the direct remote path when a mirror is
+    disabled or unavailable, an older Node lacks `repo.mirror.ensure`, or the
+    mirror lacks the requested ref.
 
 ### Auditable context handoff across providers and launchers (#12980)
 
-When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
+When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, `server/internal/assistant/todo_context_snapshot.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
 
 - **Inputs and auditability (no model call)**: assembled deterministically from the to-do brief (with exact `brief_revision`), effective recorded decisions, bounded predecessor transcript (`session.items`, anchored to `source_ranges`), and a scoped Git workspace snapshot (`git.review` against `HEAD`, labeled with `diff_ref`). Unreadable or truncated sources are labeled explicitly in `missing_sources`. Regeneration creates a new handoff record with `supersedes_id` pointing to the prior artifact while preserving earlier artifacts for audit.
+- **Commit before stopping**: the owner command and plan continuation commit the snapshot before asking the
+  predecessor to stop. They recheck the predecessor, brief and permissions before the stop. The shared task launch
+  uses the saved snapshot and its identity for the first launch. A failed snapshot write leaves the predecessor running.
 - **Prompt order and delivery tracking**: the exact persisted `summary` text is injected as the first context block before the replacement Agent's task prompt. Delivery status is tracked explicitly (`pending` → `accepted` with `target_session` and `delivered_at`, `rejected` on definite startup refusal while preserving recoverable task state, or `unknown` when launch confirmation is lost — unknown deliveries remain pending and are never auto-replayed).
 - **Idempotency and concurrency**: `(todo_id, operation_id)` is unique and combined with the per-to-do single-flight start claim so retrying the same operation or racing two requests cannot start two active workers or inject context twice.
 - **Safety refusal, approval, permission, and quiescence guards**:

@@ -67,6 +67,9 @@ type ownChange struct {
 	// reversible is present only on the audited, exactly restorable settings. Its raw before-image distinguishes an
 	// unset pointer from an explicitly saved default; applyAutomatic checks it again under the settings write lock.
 	reversible *reversibleSetting
+	// decisionClass optionally overrides proto.SettingDecisionClass when a setting's decision class depends on its
+	// payload (e.g. standing authorizations adding an outward message or spending grant).
+	decisionClass proto.DecisionClass
 }
 
 const autoApproveReversibleSettingsKey = "assistant.auto_approve_reversible_settings"
@@ -156,7 +159,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.startRequestedTasks(ctx)), nil },
 			set: s.setStartRequestedTasks},
 		{Setting: Setting{Key: "assistant.idle_auto_compact", Title: "Compact idle conversations", Actions: getSet,
-			About: "on (the default): compact an idle conversation when the idle time and context size thresholds are both reached",
+			About: "on (the default): compact an idle conversation when the idle time and context size thresholds are both reached. " +
+				"Antigravity assistant chats (the main chat and leader chats among them) follow it and the two settings below too",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.idleAutoCompact(ctx)), nil },
 			set: s.setIdleAutoCompact},
@@ -173,17 +177,21 @@ func (s *Service) allOwnSettings() []ownSetting {
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.idleAutoCompactTokens(ctx)), nil },
 			set: s.setIdleAutoCompactTokens},
 		{Setting: Setting{Key: "assistant.agy_idle_auto_compact", Title: "Compact idle Antigravity sessions", Actions: getSet,
-			About: "on (the default): proactively compact Persona-managed Antigravity sessions (task Agents and AGY assistant/direction chats) once both idle time and context size thresholds are reached",
+			About: "on (the default): proactively compact Persona-managed Antigravity sessions once both their idle time and context size thresholds are reached. " +
+				"Task agents use assistant.agy_idle_auto_compact_minutes and _tokens. Antigravity assistant chats (including the main chat and leader chats) " +
+				"use assistant.idle_auto_compact, assistant.idle_auto_compact_minutes and _tokens, like other main chats. Off stops both",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agyIdleAutoCompact(ctx)), nil },
 			set: s.setAgyIdleAutoCompact},
-		{Setting: Setting{Key: "assistant.agy_idle_auto_compact_minutes", Title: "Antigravity idle time before compaction", Actions: getSet,
-			About: "minimum idle time before automatic Antigravity session compaction; 10 minutes by default",
+		{Setting: Setting{Key: "assistant.agy_idle_auto_compact_minutes", Title: "Antigravity task agent idle time before compaction", Actions: getSet,
+			About: "An Antigravity task agent must be idle for at least this long before automatic compaction. The default is 10 minutes. " +
+				"Antigravity assistant chats use assistant.idle_auto_compact_minutes instead",
 			Value: "a whole number from 1 to 1440"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agyIdleAutoCompactMinutes(ctx)), nil },
 			set: s.setAgyIdleAutoCompactMinutes},
-		{Setting: Setting{Key: "assistant.agy_idle_auto_compact_tokens", Title: "Antigravity context size before compaction", Actions: getSet,
-			About: "minimum context size before automatic Antigravity session compaction; 200000 tokens by default",
+		{Setting: Setting{Key: "assistant.agy_idle_auto_compact_tokens", Title: "Antigravity task agent context size before compaction", Actions: getSet,
+			About: "An Antigravity task agent needs at least this much context before automatic compaction. The default is 200,000 tokens. " +
+				"Antigravity assistant chats use assistant.idle_auto_compact_tokens instead",
 			Value: "a whole number from 10000 to 10000000"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agyIdleAutoCompactTokens(ctx)), nil },
 			set: s.setAgyIdleAutoCompactTokens},
@@ -387,6 +395,15 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.taskLessons(ctx)), nil },
 			set: s.setTaskLessons},
+		{Setting: Setting{Key: "assistant.memory_dreaming", Title: "Consolidate preferences into memory", Actions: getSet,
+			About: "off (the default, or follows manager.json's assistant.memory_dreaming until changed here): nothing runs in the background. " +
+				"on: while the main chat on a personal computer is idle, a background pass (at most once a day, using the Information processing model) " +
+				"summarizes durable preferences and explicit corrections from recent user messages into an editable dreaming.md note in Memory, " +
+				"excluding Health, other chats, tool output, and automated messages. Turning off stops future passes while keeping existing notes. " +
+				"Applies from the next idle check",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.memoryDreaming(ctx)), nil },
+			set: s.setMemoryDreaming},
 		{Setting: Setting{Key: "assistant.close_ended_terminals", Title: "Close an Agent's terminal when it ends", Actions: getSet,
 			About: "off (the default): an Agent's terminal tab stays open after it stops, with the shell it ran in, until the user " +
 				"closes it. on: when an Agent Persona started ends, Persona closes the tab it opened for it, the way Archive and " +
@@ -601,6 +618,17 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(s.settings(ctx).todosV2DigestWindowMinutes()), nil
 			},
 			set: s.setTodosV2DigestWindowMinutes},
+		{Setting: Setting{Key: memoryExtensionStandingSettingKey, Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_extension_standing_bytes"), Actions: getSet,
+			About: "how many bytes of the memory extension's standing (always-in-context) entries each conversation's standing context carries: " +
+				"4096 (4 KB, the default), 8192 (8 KB) or 16384 (16 KB), in bytes of entry text; no other value is accepted. " +
+				"It is the budget when the extension states none, and the most it may state when above 8192 (an extension's own " +
+				"stated budget up to 8192 holds as before). Past it the most important entries are kept and the rest left out whole. " +
+				"Applies from the next message, no restart; a larger choice adds up to that many bytes to every main-conversation snapshot",
+			Value: "4096, 8192 or 16384 (bytes)"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).memoryExtensionStandingBytes()), nil
+			},
+			set: s.setMemoryExtensionStandingBytes},
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
@@ -781,9 +809,13 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if toolName == "" {
 		toolName = "persona_settings"
 	}
+	class := change.decisionClass
+	if !class.Valid() {
+		class = proto.SettingDecisionClass(o.Key, action, false)
+	}
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Kind: proto.IxPermission, ToolName: toolName, Summary: proposal, ToolInput: shown, SessionTitle: "Persona",
-		CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
+		DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
 	op := approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key,
 		Denied:      "The user declined the change: nothing changed.",
@@ -904,7 +936,7 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 	"assistant.machine_fallbacks": "title_machine_fallbacks", "assistant.machine_fallback_minutes": "title_machine_fallback_minutes",
 	"assistant.recording_days": "title_recording_days", "assistant.recording_audio_days": "title_recording_audio_days", "assistant.recording_text_days": "title_recording_text_days", "assistant.delivery_gate": "title_delivery_gate", "assistant.done_needs_delivery": "title_done_needs_delivery",
 	"assistant.review_sample_percent": "title_review_sample_percent", "assistant.leaders": "title_leaders", "assistant.briefing_waits": "title_briefing_waits", "assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context", "assistant.chat_reply_relay": "title_chat_reply_relay", chatReplyMutedChatsKey: "title_chat_reply_relay_muted_chats",
-	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
+	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.memory_dreaming": "title_memory_dreaming", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
 	supervisionTriageSettingKey:               "title_supervision_triage",
 	"assistant.load_all_tools":                "title_load_all_tools",
 	"assistant.meeting_transcription_default": "title_meeting_transcription_default",
@@ -912,6 +944,7 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 	"assistant.kb_topics": "title_kb_topics", "assistant.main_background_folded": "title_main_background_folded",
 	"assistant.fold_routine_relay_replies": "title_fold_routine_relay_replies",
 	"assistant.main_compact_window":        "title_main_compact_window",
+	memoryExtensionStandingSettingKey:      "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":          "title_recent_task_chats", admissionSettingsKey: "title_admission", trustSetting: "title_task_trust",
 	dashboardsSettingKey: "title_dashboards"}
 
@@ -926,7 +959,12 @@ const (
 	todosV2FoldChildrenSettingKey        = "assistant.todos_v2_fold_children"
 	todosV2QuietHoursSettingKey          = "assistant.todos_v2_quiet_hours"
 	todosV2DigestWindowMinutesSettingKey = "assistant.todos_v2_digest_window_minutes"
+	memoryExtensionStandingSettingKey    = "assistant.memory_extension_standing_bytes"
 )
+
+// memoryExtensionStandingBytesInvalid is the refusal of a standing budget that is not one of
+// memoryExtensionStandingOptions, from PUT /api/v1/assistant and persona_settings alike.
+const memoryExtensionStandingBytesInvalid = "memory_extension_standing_bytes must be 4096, 8192 or 16384 (bytes: 4 KB, 8 KB or 16 KB)"
 
 // clipped is a value as the card shows it, in l.
 func clipped(l i18n.Lang, s string) string {
@@ -944,7 +982,7 @@ func (s *Service) setIdleAutoCompact(ctx context.Context, raw json.RawMessage) (
 	return s.setBoolSetting(ctx, raw, s.idleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_unchanged"), func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.IdleAutoCompact },
-		"Idle compaction setting saved (%v); applies from the next unattended message.")
+		"Idle compaction setting saved (%v).")
 }
 
 func (s *Service) setIdleAutoCompactMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1508,6 +1546,13 @@ func (s *Service) setTaskLessons(ctx context.Context, v json.RawMessage) (*ownCh
 		"assistant.task_lessons is %v from the next accepted task and the next new Agent on (lessons already learned stay on the project's page).")
 }
 
+func (s *Service) setMemoryDreaming(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.memoryDreaming, "assistant.memory_dreaming is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_memory_dreaming", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.MemoryDreaming },
+		"assistant.memory_dreaming is %v from the next idle main-chat check on (existing memory notes stay).")
+}
+
 func (s *Service) setCloseEndedTerminals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.closeEndedTerminals, "assistant.close_ended_terminals is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_close_ended_terminals", i18n.Args{"before": before, "after": after})
@@ -1707,6 +1752,35 @@ func (s *Service) setTodosV2CanWaitSLAHours(ctx context.Context, v json.RawMessa
 			s.settingsChanged(ctx)
 			s.todosChanged(ctx)
 			return fmt.Sprintf("%s is %d (applies when todos_v2 is enabled).", todosV2CanWaitSLASettingKey, next), nil
+		},
+	}, nil
+}
+
+// setMemoryExtensionStandingBytes is persona_settings' set of assistant.memory_extension_standing_bytes: one of
+// memoryExtensionStandingOptions, a JSON number; anything else is refused, never rounded or capped.
+func (s *Service) setMemoryExtensionStandingBytes(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var bytes *int
+	if err := json.Unmarshal(v, &bytes); err != nil || bytes == nil || !slices.Contains(memoryExtensionStandingOptions, *bytes) {
+		return nil, errors.New(memoryExtensionStandingBytesInvalid)
+	}
+	next := *bytes
+	before := s.settings(ctx).memoryExtensionStandingBytes()
+	if next == before {
+		return &ownChange{summary: memoryExtensionStandingSettingKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_memory_extension_standing_bytes", i18n.Args{"before": before / 1024, "after": next / 1024})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MemoryExtensionStandingBytes = &next; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return fmt.Sprintf("%s is %d (bytes; applies from the next message).", memoryExtensionStandingSettingKey, next), nil
 		},
 	}, nil
 }

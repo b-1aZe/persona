@@ -61,10 +61,6 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 		return false
 	}
 	alt, note, moved := s.healthDetour(ctx, m, s.startLauncher(ctx, t.Launcher), func(alt Device) bool {
-		if t.Role == roleLeader && s.isWorkMachine(alt.ID) { // a task leader never lands on a work-trust computer
-			placementOf(ctx).hit(alt.ID, "leader_work_machine", nil)
-			return false
-		}
 		if t.scratchWorkspace() {
 			if !alt.ScratchWorkspace {
 				placementOf(ctx).hit(alt.ID, "scratch_unsupported", nil)
@@ -92,16 +88,6 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 		}
 	}
 	return moved
-}
-
-// leaderOnWorkMachine refuses a task leader placed on a work-trust computer: its agents there get only the reporting
-// tools, so the role could not work, and the privacy boundary is not widened for it.
-func (s *Service) leaderOnWorkMachine(t *PlanTask, m Device) error {
-	if t.Role == roleLeader && s.isWorkMachine(m.ID) {
-		return fmt.Errorf("role \"leader\" cannot run on %s: a work-trust computer gives its agents only the reporting tools, so it could "+
-			"not supervise workers. Put the task leader on a computer you own", m.Name)
-	}
-	return nil
 }
 
 // noteWhy adds note to t's why (once), in brackets after the assistant's reason: the card shows it.
@@ -203,6 +189,16 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 // identical checks coalesce in-flight, and positive confirmations are reused within the same logical placement
 // decision (placementOf(ctx)); separate requests always re-check live so deleted directories are rejected immediately.
 func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) bool {
+	status := s.taskDirectoryStatus(ctx, machine, dir)
+	if status == "" {
+		return true
+	}
+	placementOf(ctx).hit(machine, status, nil)
+	return false
+}
+
+// taskDirectoryStatus returns an empty key for an existing directory, or the placement diagnostic for the probe.
+func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	flightKey := taskDirCacheKey(machine, dir)
@@ -210,35 +206,41 @@ func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) 
 	if pl := placementOf(ctx); pl != nil && pl.ID != "" {
 		cacheKey = pl.ID + "\x00" + flightKey
 	}
-	exists, err := s.tasks.dirMeta.dirExists.getOrFetch(
+	status, err := s.tasks.dirMeta.dirStatus.getOrFetch(
 		ctx,
 		s.taskMetaNow,
 		flightKey,
 		cacheKey,
 		5*time.Second,
-		func(ok bool) bool { return ok },
+		func(status string) bool { return status == "" },
 		nil,
-		func(callCtx context.Context) (bool, error) {
+		func(callCtx context.Context) (string, error) {
 			var res struct {
 				Stats []struct {
-					Path string `json:"path"`
-					Kind string `json:"kind"`
+					Path             string `json:"path"`
+					Kind             string `json:"kind"`
+					MissingConfirmed bool   `json:"missing_confirmed"`
 				} `json:"stats"`
 			}
 			if err := s.call(callCtx, machine, "fs.stat", map[string]any{"paths": []string{dir}}, &res); err != nil {
-				return false, err
+				return "", err
 			}
-			return len(res.Stats) == 1 && res.Stats[0].Path == dir && res.Stats[0].Kind == "dir", nil
+			if len(res.Stats) == 1 && res.Stats[0].Path == dir {
+				stat := res.Stats[0]
+				switch {
+				case stat.Kind == "dir":
+					return "", nil
+				case stat.Kind == "file", stat.Kind == "missing" && stat.MissingConfirmed:
+					return "directory_missing", nil
+				}
+			}
+			return "directory_unknown", nil
 		},
 	)
 	if err != nil {
-		placementOf(ctx).hit(machine, "directory_unknown", nil)
-		return false
+		return "directory_unknown"
 	}
-	if !exists {
-		placementOf(ctx).hit(machine, "directory_missing", nil)
-	}
-	return exists
+	return status
 }
 
 // deferredTaskStart is the first input of a Companion session that answered Starting after defer_mcp. It is activated
@@ -523,8 +525,19 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	prompt := t.Prompt
 	if t.HandoffID != "" {
-		if handoffSummary := strings.TrimSpace(s.todoHandoffSummary(ctx, t.HandoffID)); handoffSummary != "" {
-			prompt = agentprompt.WithContext(fit.agent, prompt, handoffSummary)
+		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
+		if err != nil {
+			return "", "", err
+		}
+		if handoff == nil || handoff.TodoID != t.TodoID {
+			return "", "", errors.New("the saved handoff for this to-do is unavailable")
+		}
+		if err := checkHandoffBrief(t, *handoff); err != nil {
+			return "", "", err
+		}
+		prompt = agentprompt.WithContext(fit.agent, prompt, strings.TrimSpace(handoff.Summary))
+		if !retry {
+			params["op_id"] = handoff.ID
 		}
 	}
 	if t.usesPreparedWorkspace() && len(t.WorkspaceResolved.Repositories) > 0 {
@@ -553,8 +566,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
 		prompt += "\n\n" + prompts.RenderTaskDoneWhen(t.DoneWhen)
 	}
-	var entry prompts.TaskHandoff // none verified: a work machine, no to-do
-	if t.TodoID != "" && !s.isWorkMachine(m.ID) {
+	var entry prompts.TaskHandoff // none verified: no to-do
+	if t.TodoID != "" {
 		entry = s.taskEntry(ctx, m.ID, fit)
 		rules = append(rules, prompts.RenderTaskHandoff(entry))
 	}
@@ -568,12 +581,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// Files for the user are named by path, never pasted into the reply (task_files.go, #10511). Always asked for,
 	// unlike the closeout form below, which depends on a switch.
 	rules = append(rules, prompts.RenderTaskFiles(answerLanguage(s.hello(ctx).Locale)))
-	// One structured closeout carries delivery too when both switches are on.
-	delivery := !t.Readonly && s.doneNeedsDelivery(ctx)
-	brief := s.closeoutBrief(ctx, m.ID, delivery)
-	if delivery { // what done means: live and checked (delivery.go)
-		rules = append(rules, prompts.RenderTaskDelivery(brief != ""))
+	contract, _ := s.briefOfTodo(t.TodoID)
+	if t.Brief != nil {
+		contract = *t.Brief
 	}
+	delivery := !t.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive
+	if delivery {
+		rules = append(rules, prompts.RenderTaskDelivery(string(s.lang(ctx))))
+	}
+	brief := s.closeoutBrief(ctx, m.ID, delivery)
 	if brief != "" {
 		rules = append(rules, brief)
 	}
