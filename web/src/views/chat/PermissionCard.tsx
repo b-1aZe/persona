@@ -153,7 +153,7 @@ export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource }: { 
     <div className="flex flex-col gap-2">
       {from &&
         (sourceHref ? (
-          <p data-permission-from title={from} className="flex min-w-0 text-[12px] leading-snug text-ink-3">
+          <p data-permission-from title={from} className="flex min-w-0 text-label leading-snug text-ink-3">
             <a
               href={sourceHref}
               onClick={openSource}
