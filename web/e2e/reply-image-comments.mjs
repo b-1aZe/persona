@@ -146,7 +146,13 @@ async function exercise(session, language, theme, verifySend) {
     await expect(editor).toHaveValue(note);
     const finalNote = "Please revise the legend colors.";
     await editor.fill(finalNote);
-    await save.click();
+    await page.locator("[data-comment-bar] [data-comment-jump]").click();
+    await expect(editor).toBeHidden();
+    await expect(reply.getByRole("button", { name: summer, exact: true })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(viewer).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(viewer).toBeHidden();
     const overall = session === agent ? "Update the summer chart." : "";
     if (overall) await page.locator("[data-composer-input]").fill(overall);
     const message = page.getByTestId("composer-send");

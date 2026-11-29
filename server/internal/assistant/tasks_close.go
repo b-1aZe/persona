@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -124,7 +125,7 @@ func retirable(s proto.Session, doneAt, now time.Time) bool {
 
 // retirableAfter is retirable with the time the agent must have been still.
 func retirableAfter(s proto.Session, doneAt, now time.Time, idle time.Duration) bool {
-	isRuntime := runtimeCloseable(s)
+	isRuntime := runtimeCanClose(s)
 	switch {
 	case s.Assistant, s.Starting, !s.StartedByPersona, s.Archived:
 		return false
@@ -140,7 +141,7 @@ func retirableAfter(s proto.Session, doneAt, now time.Time, idle time.Duration) 
 		return false // more to come, or something it runs that the user may be using
 	}
 	// Only agents a node quits with Ctrl+C in their pane (node retire.go stoppable), or runtime-backed sessions with
-	// an explicit close capability (session.close). agy quits in panes too (#11087).
+	// an explicit close capability (session.retire close_terminal). agy quits in panes too (#11087).
 	if !isRuntime && s.Agent != "" && s.Agent != "claude" && s.Agent != "codex" && s.Agent != "traex" && s.Agent != "agy" {
 		return false
 	}
@@ -220,7 +221,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 			since = w.running
 		}
 		startupBlocked := now.Sub(a.doneAt) >= taskCloseIdle && blockedAtTaskStartup(c)
-		if !startupBlocked && (!retirable(c, since, now) || (runtimeCloseable(c) && !s.closeEndedTerminals(ctx))) {
+		if !startupBlocked && (!retirable(c, since, now) || (runtimeCanClose(c) && !s.closeEndedTerminals(ctx))) {
 			continue
 		}
 		if s.sessionActivityReason(ctx, a.machine, a.session, now) != "" {
@@ -305,7 +306,7 @@ func (s *Service) stopTaskStartup(ctx context.Context, refused taskCloseRefused,
 		return false
 	}
 	params := map[string]any{"session_id": a.session}
-	if err := s.call(cctx, a.machine, deviceSessionStop, params, nil); err != nil {
+	if err := s.call(cctx, a.machine, deviceSessionStop, params, nil); err != nil && !retirementPaneMissing(err) {
 		s.noteTaskCloseError(refused, "task "+a.todo, a.machine, c, now, err)
 		return false
 	}
@@ -324,7 +325,7 @@ func (seen doneSeen) see(key [2]string, done time.Time, c proto.Session, now tim
 	w.stopped = w.stopped || stopped
 	switch {
 	case c.Starting: // still launching (the task was done before it started, #2954): neither stopped nor running yet
-	case c.Status == proto.StatusOffline || (!runtimeCloseable(c) && c.PaneID == ""):
+	case c.Status == proto.StatusOffline || (!runtimeCanClose(c) && c.PaneID == ""):
 		w.stopped, w.running = true, time.Time{}
 	default:
 		if w.stopped {
@@ -380,16 +381,20 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 	if cctx.Err() != nil {
 		return false
 	}
-	if runtimeCloseable(c) {
+	if runtimeCanClose(c) {
 		if agentCloseBusy(c) || !s.closeEndedTerminals(ctx) {
 			return false
 		}
-		if err := s.call(cctx, machine, "session.close", map[string]any{"session_id": c.SessionID}, nil); err != nil {
+		closed, err := s.closeEndedTerminal(cctx, machine, c.SessionID, cause)
+		if err != nil {
 			s.noteTaskCloseError(refused, who, machine, c, now, err)
 			return false
 		}
+		if !closed {
+			return false
+		}
 		delete(refused, key)
-		s.logf("%s: closed runtime agent %s/%s via session.close (close_ended_terminals)", who, machine, c.SessionID)
+		s.logf("%s: closed runtime agent %s/%s via session.retire (close_ended_terminals)", who, machine, c.SessionID)
 		return true
 	}
 	// Both task and long-idle retirement honor close-on-end (#10355) through the guarded stop RPC.
@@ -398,7 +403,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 	if closeIt {
 		params["close_terminal"] = true
 	}
-	if err := s.call(cctx, machine, nodeproto.StopIfIdle, params, &res); err != nil {
+	if err := s.call(cctx, machine, nodeproto.StopIfIdle, params, &res); err != nil && !retirementPaneMissing(err) {
 		s.noteTaskCloseError(refused, who, machine, c, now, err)
 		return false
 	}
@@ -410,6 +415,18 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 		s.logf("%s: stopped agent %s/%s (its terminal stays)", who, machine, c.SessionID)
 	}
 	return true
+}
+
+func retirementPaneMissing(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return false
+	}
+	if re.Code != "" {
+		return re.Code == "pane_not_found"
+	}
+	// Older nodes sent herdr.Error as an uncoded RPC error, starting with the engine's exact code.
+	return strings.HasPrefix(re.Message, "pane_not_found: ")
 }
 
 func (s *Service) noteTaskCloseError(refused taskCloseRefused, who, machine string, c proto.Session, now time.Time, err error) {
