@@ -361,36 +361,72 @@ test.describe("main chat history scroll anchor", () => {
     expect(Math.abs(await messageOffset(scroller, "u3#0") - offset)).toBeLessThan(1);
   });
 
-  test("keeps the visible message when deferred history cards render", async ({ page, openLongChat }) => {
-    const older = holdResponse();
-    const cardModule = holdResponse();
-    const calls: FeedItem[] = olderNotices.slice(0, 24).map(({ id, at, conversation }) => ({
-      id, at, conversation, kind: "urgent_call",
-      body: { id, title: `Earlier call ${id}`, state: "ended" },
-    }));
-    await openLongChat({
-      totalTurns: 7, initialTailTurns: 5, feed: Promise.resolve([...calls, recentNotice]),
-      loadOlder: async () => { await older.ready; return []; },
+  for (const scrolling of [false, true]) {
+    test(`keeps the visible message when deferred history cards render (scrolling: ${scrolling})`, async ({ page, openLongChat }) => {
+      const older = holdResponse();
+      const cardModule = holdResponse();
+      const calls: FeedItem[] = olderNotices.slice(0, 24).map(({ id, at, conversation }) => ({
+        id, at, conversation, kind: "urgent_call",
+        body: { id, title: `Earlier call ${id}`, state: "ended" },
+      }));
+      await openLongChat({
+        totalTurns: 7, initialTailTurns: 5, feed: Promise.resolve([...calls, recentNotice]),
+        loadOlder: async () => { await older.ready; return []; },
+      });
+      const cardChunk = /\/assets\/UrgentCallLine-[^/]+\.js$/;
+      await page.route(cardChunk, async (route) => {
+        await cardModule.ready;
+        await route.continue();
+      });
+      const scroller = page.locator("[data-chat-scroll]");
+      await expect(scroller.getByText("Recent activity already loaded")).toBeAttached();
+      await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
+      await scrollToReadingPosition(scroller, 40);
+      await expect(scroller.locator("[data-loading-earlier]")).toBeVisible();
+      const offset = await messageOffset(scroller, "u3#0");
+      const requested = page.waitForRequest((request) => cardChunk.test(request.url()));
+      older.release();
+      await requested;
+      const cards = scroller.getByRole("button", { name: /Earlier call/ });
+      await expect(cards).toHaveCount(0);
+      if (scrolling) {
+        await scroller.evaluate((el) => {
+          const content = el.querySelector("[data-chat-content]")!;
+          const observer = new MutationObserver(() => {
+            if (!content.textContent?.includes("Earlier call ")) return;
+            observer.disconnect();
+            // Deliver the scroll event after the cards mount and before resize observers run.
+            el.scrollTop += 10;
+            el.dispatchEvent(new Event("scroll"));
+          });
+          observer.observe(content, { childList: true, subtree: true });
+        });
+      }
+      cardModule.release();
+      await expect(cards).toHaveCount(calls.length);
+      await expect.poll(async () => Math.abs(await messageOffset(scroller, "u3#0") - offset + (scrolling ? 10 : 0))).toBeLessThan(1);
     });
-    const cardChunk = /\/assets\/UrgentCallLine-[^/]+\.js$/;
-    await page.route(cardChunk, async (route) => {
-      await cardModule.ready;
-      await route.continue();
-    });
+  }
+
+  test("keeps a paragraph in place when its partially visible reply grows above it", async ({ page, openLongChat }) => {
+    await openLongChat({ totalTurns: 5, initialTailTurns: 5 });
     const scroller = page.locator("[data-chat-scroll]");
-    await expect(scroller.getByText("Recent activity already loaded")).toBeAttached();
     await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
-    await scrollToReadingPosition(scroller, 40);
-    await expect(scroller.locator("[data-loading-earlier]")).toBeVisible();
-    const offset = await messageOffset(scroller, "u3#0");
-    const requested = page.waitForRequest((request) => cardChunk.test(request.url()));
-    older.release();
-    await requested;
-    const cards = scroller.getByRole("button", { name: /Earlier call/ });
-    await expect(cards).toHaveCount(0);
-    cardModule.release();
-    await expect(cards).toHaveCount(calls.length);
-    await expect.poll(async () => Math.abs(await messageOffset(scroller, "u3#0") - offset)).toBeLessThan(1);
+    await scrollToReadingPosition(scroller, 180);
+    const turn = scroller.locator('[data-line="seg:u1#0"] > section');
+    const paragraph = turn.getByText(/^Detailed response block/).last();
+    await expect(paragraph).toBeInViewport();
+    const offset = () => paragraph.evaluate((el) =>
+      el.getBoundingClientRect().top - el.closest("[data-chat-scroll]")!.getBoundingClientRect().top,
+    );
+    const before = await offset();
+    await turn.evaluate((section) => {
+      // Model a delayed attachment adding height above the visible paragraph within the existing exchange.
+      const attachment = document.createElement("div");
+      attachment.style.flex = "0 0 160px";
+      section.prepend(attachment);
+    });
+    await expect.poll(async () => Math.abs(await offset() - before)).toBeLessThan(1);
   });
 
   test("fills a short first page while keeping the latest messages in view", async ({ page, openLongChat }) => {

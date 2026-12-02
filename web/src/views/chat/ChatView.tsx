@@ -1256,11 +1256,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const v = firstLineInView(el);
     readingAnchor.current = v.line ? { session: sessionKey, line: v.line, offset: v.offset, contentTop: v.offset + el.scrollTop } : null;
   }, [sessionKey]);
-  const keepReadingRow = useCallback((el: HTMLDivElement, row: HTMLElement, saved: ReadingAnchor, viewTop: number) => {
+  const keepReadingRow = useCallback((el: HTMLDivElement, row: HTMLElement, saved: ReadingAnchor, viewTop: number, changes: readonly SizeChange[] = []) => {
     // Compare content coordinates so a scroll that precedes its browser event is kept.
-    const offset = row.getBoundingClientRect().top - viewTop;
-    const contentTop = offset + el.scrollTop;
-    const shift = contentTop - saved.contentTop;
+    const rowTop = row.getBoundingClientRect().top;
+    const contentTop = rowTop - viewTop + el.scrollTop;
+    const beforeRow = contentTop - saved.contentTop;
+    // Changes before the row are already measured. Keep the existing compensation inside a partially visible reply.
+    const withinView = changes.length ? shiftAbove(changes.filter((change) => change.top >= rowTop), viewTop + beforeRow) : 0;
+    const shift = beforeRow + withinView;
     if (Math.abs(shift) < 0.5) return;
     setScrollTop(el, el.scrollTop + shift);
     saved.contentTop = contentTop;
@@ -1294,6 +1297,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
     front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;
   } | null>(null);
+  const keepAssistantReadingRow = useCallback((el: HTMLDivElement, viewTop: number, changes?: SizeChange[]) => {
+    const settled = settledHistory.current;
+    const saved = readingAnchor.current;
+    const row = scrollMode.current === "reading" && settled?.el === el &&
+      settled.assistantLines !== NO_DISPLAY_LINES && saved?.session === settled.session && chatLineRow(el, saved.line);
+    if (!saved || !row) return false;
+    keepReadingRow(el, row, saved, viewTop, changes);
+    return true;
+  }, [keepReadingRow]);
   const suppressAutoEarlier = useRef(false);
   type EarlierRead = {
     el: HTMLDivElement; scope: string; history: string; readers: number; pages: Set<symbol>;
@@ -1507,17 +1519,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (atEnd.current) setScrollTop(sc, height);
     else {
       // Deferred Assistant activity can resize the timeline without resizing any transcript segment.
-      const saved = readingAnchor.current;
-      const row = scrollMode.current === "reading" && settled?.el === sc &&
-        settled.assistantLines !== NO_DISPLAY_LINES && saved?.session === settled.session && chatLineRow(sc, saved.line);
-      if (saved && row) {
-        keepReadingRow(sc, row, saved, viewTop);
-        return;
-      }
+      if (keepAssistantReadingRow(sc, viewTop, changes)) return;
       const shift = shiftAbove(changes, viewTop);
       if (shift) setScrollTop(sc, sc.scrollTop + shift);
     }
-  }, [holdLanding, keepReadingRow, setScrollTop]);
+  }, [holdLanding, keepAssistantReadingRow, setScrollTop]);
   const sizes = useCallback(() => (resized.current ??= new ResizeObserver((entries) => {
       if (!scroller.current) return;
       compensate(segmentChanges(entries, heights.current));
@@ -1663,9 +1669,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!el) return;
     const height = el.scrollHeight;
     const settled = settledHistory.current;
-    if (settled?.el === el) settled.height = height;
-    const gap = height - el.scrollTop - el.clientHeight;
     const delta = el.scrollTop - scrollWriter.current.lastTop;
+    if (settled?.el === el && settled.height !== height) {
+      settled.height = height;
+      // A scroll event can arrive before the resize observer that would correct the reading row.
+      keepAssistantReadingRow(el, el.getBoundingClientRect().top);
+    }
+    const gap = height - el.scrollTop - el.clientHeight;
     scrollWriter.current.lastTop = el.scrollTop;
     if (scrollMode.current === "jumping_to_end") return;
     const nonScrollable = fitsViewport(el);
@@ -2419,7 +2429,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         follow(true);
         pinEnd();
       } else captureReadingAnchor(el);
-      scrollWriter.current.lastTop = el.scrollTop;
+      if (!assistant || historyRewritten) scrollWriter.current.lastTop = el.scrollTop;
     } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
       captureReadingAnchor(el);
     }
