@@ -88,6 +88,15 @@ func (c recordingCore) RecomputeSpeakerStats(in recordingwire.SpeakerRecomputeIn
 func (c recordingCore) ApplySpeakerEdit(in recordingwire.SpeakerEditInput) (recordingwire.SpeakerEditOutput, error) {
 	return recordingspeakersadapt.ApplyEdit(in)
 }
+func (c recordingCore) AlignTranscriptSpeakers(in recordingwire.SpeakerAlignInput) (recordingwire.SpeakerAlignOutput, error) {
+	return recordingspeakersadapt.AlignTranscript(in)
+}
+func (c recordingCore) AttributeDebateSpeakers(in recordingwire.SpeakerDebatesAttrInput) (recordingwire.SpeakerDebatesAttrOutput, error) {
+	return recordingspeakersadapt.AttributeDebates(in)
+}
+func (c recordingCore) ResolveDebateDisplays(in recordingwire.SpeakerDisplayInput) []recordingwire.SpeakerDisplayLabel {
+	return recordingspeakersadapt.ResolveDebateDisplays(in)
+}
 func (c recordingCore) RenderTranscript(r *Recording, segs []RecordingSegment) string {
 	return c.e.Store.renderTranscript(r, segs)
 }
@@ -133,7 +142,7 @@ func (c recordingCore) CommitRecording(r *Recording, segs []RecordingSegment) er
 	return c.e.Store.commitRecording(r, segs)
 }
 func (c recordingCore) PutMeta(r *Recording) error {
-	return c.e.Store.putEntity(KindRecording, r.ID, r, &r.Tagging, false)
+	return c.e.Store.putEntity(KindRecording, string(r.ID), r, &r.Tagging, false)
 }
 func (c recordingCore) PutSummary(id recordingwire.ID, text string) error {
 	return c.e.Store.putSummary(KindRecording, string(id), text, false)

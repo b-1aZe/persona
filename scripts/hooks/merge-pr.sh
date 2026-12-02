@@ -1,5 +1,5 @@
 #!/bin/bash
-# Merge a PR only after the privacy scan passes on what it changes (CLAUDE.md "Development workflow"):
+# Merge a PR only after the privacy scan passes on what it changes (docs/operations/development-workflow.md "Development workflow"):
 #   scripts/hooks/merge-pr.sh <PR number>
 # Reads the PR once, scans its commits on top of its base and the squash commit's message (`<title> (#N)` and the body)
 # with this machine's private values (docs/operations/testing.md "Privacy scan"), then squash-merges exactly the head
@@ -65,13 +65,9 @@ trap 'rm -rf "$tmp"' EXIT
 # One snapshot, so every field comes from the same moment. The squash message is passed to the merge instead of being
 # left to GitHub, which would take the title and body as they are when it merges, edits after the scan included.
 gh pr view "$pr" --json headRefOid,headRefName,isCrossRepository,baseRefName,title,body,labels > "$tmp/pr.json"
-# A release PR is not mergeable on privacy checks alone: all its platform jobs must have verified the proposed
-# merge result. Ordinary PRs retain the existing exact-head/privacy path.
-if [[ "$(python3 -c 'import json; print(json.load(open("'"$tmp"'/pr.json"))["title"])')" == release:* ]]; then
-  python3 "$root/scripts/operations/release_merge_gate.py" "$pr" \
-    "$(python3 -c 'import json; print(json.load(open("'"$tmp"'/pr.json"))["headRefOid"])')" \
-    "$(python3 -c 'import json; print(json.load(open("'"$tmp"'/pr.json"))["title"])')"
-fi
+# Every read of the snapshot goes through this one step, with the directory as an argument: Git Bash converts an MSYS
+# path in a program's arguments, never inside a `python3 -c` string, and the file is read as UTF-8 whatever the locale.
+# A failed read stops the merge here; an empty title would have skipped the release gate below (#20658).
 python3 - "$tmp" "$pr" <<'PY'
 import json, re, sys
 tmp, pr = sys.argv[1:]
@@ -83,14 +79,20 @@ if not (all(isinstance(r, str) and re.fullmatch(r"\S+", r) for r in (head, branc
 subject = "%s (#%s)" % (title, pr)
 same_repo = "" if v["isCrossRepository"] else "yes"
 files = {"fields": "".join(line + "\n" for line in (head, branch, same_repo, base)), "subject": subject, "body": body,
-         "message": subject + "\n\n" + body}  # what the squash commit records
+         "message": subject + "\n\n" + body, "title": title}  # what the squash commit records; the release check
 for name, text in files.items():
     with open(tmp + "/" + name, "w", encoding="utf-8", newline="") as out:
         out.write(text)
 PY
 { IFS= read -r head; IFS= read -r branch; IFS= read -r same_repo; IFS= read -r base; } < "$tmp/fields"
 subject="$(<"$tmp/subject")"
+title="$(<"$tmp/title")"
 [ -z "$expect_head" ] || [ "$head" = "$expect_head" ] || { echo "merge-pr: the PR head differs from the reviewed head" >&2; exit 1; }
+# A release PR is not mergeable on privacy checks alone: all its platform jobs must have verified the proposed
+# merge result. Ordinary PRs retain the existing exact-head/privacy path.
+if [[ "$title" == release:* ]]; then
+  python3 "$root/scripts/operations/release_merge_gate.py" "$pr" "$head" "$title"
+fi
 # The fetched sha, not origin/<base>: that ref only moves when the clone's fetch refspec maps it. Each fetch lands in
 # its own per-PR ref, never FETCH_HEAD, which belongs to the whole checkout: another fetch in it (the watcher preparing
 # a worktree in the same clone, #16759) would replace the value between these two lines.
@@ -113,6 +115,28 @@ python3 "$root/scripts/ci/changed_ratchets.py" --root "$root" --base "$base_sha"
 # Module-only, docs-only and tests-only PRs pass untouched.
 git -C "$root" diff --no-renames --name-only -z "$base_sha...$head" > "$tmp/changed-files" \
   || { echo "merge-pr: could not list the files #$pr changes" >&2; exit 1; }
+# A web PR's final build line is part of its evidence (docs/web/web.md "Running it"). Re-surface it when the room it
+# reports is below FIRST_SCREEN_LOW_ROOM at this head. This is deliberately advisory: no second build, no new failure,
+# and non-web PRs return before reading either the source or the body. The last such line is the final build's.
+python3 - "$root" "$head" "$tmp/changed-files" "$tmp/body" <<'PY' || echo "merge-pr: first-screen advisory unavailable; merge continues" >&2
+import re, subprocess, sys
+root, head, files_path, body_path = sys.argv[1:]
+files = open(files_path, "rb").read().split(b"\0")
+if not any(path.startswith(b"web/") for path in files):
+    raise SystemExit(0)
+body = open(body_path, encoding="utf-8").read()
+lines = list(re.finditer(r"startup-preload: first screen[^\n]*?;\s*(-?[\d,]+) B left under FIRST_SCREEN_BUDGET \([A-Za-z0-9-]+\)[^\n]*", body))
+if not lines:
+    raise SystemExit(0)
+source = subprocess.run(["git", "-C", root, "show", f"{head}:web/src/startup-preload.ts"], capture_output=True, text=True).stdout
+threshold = re.search(r"export const FIRST_SCREEN_LOW_ROOM = ([\d_]+);", source)
+if not threshold:
+    raise SystemExit(0)
+reported = lines[-1]
+room = int(reported.group(1).replace(",", ""))
+if room < int(threshold.group(1).replace("_", "")):
+    print("merge-pr: web first-screen advisory: " + reported.group(0).strip().strip("`"))
+PY
 python3 "$root/scripts/hooks/core-change-check.py" --snapshot "$tmp/pr.json" --files-from "$tmp/changed-files" "$pr"
 # The merge as it will land, counted: a weak type the PR adds to the contract packages or the hub's handlers is refused
 # here, not found on main later (scripts/ci/merge_wire_types.py, #15397). Needs Go; without it nothing is merged.

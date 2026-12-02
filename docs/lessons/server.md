@@ -1,5 +1,86 @@
 # Lessons: hub / node and networking
 
+## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
+
+- A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
+  that flushes is buffered, so the app sees nothing until it returns. The WebSocket is no way round it either: a manager's
+  `ws.broadcast` goes to every app and into the hub's replay log (2000 events, 15 minutes), a new type needs the hub's
+  `managerMessageTypes`, and a client whose queue (512) fills is disconnected. A reply's translation streams by polling
+  the same route instead: start, then `{id, after}` held by the manager until there is more. Keep the hold under the hub's
+  slow-request log line (2 s): a longer one writes a log line per poll.
+- A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
+  the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
+  `io.ReadAll(r.Body)` first.
+- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
+  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+
+## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
+
+- systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
+  shared herdr's transient unit (or the node's unit) were all lost when one Agent's heavy build was killed, and their
+  half-finished tool calls then ended turns with only "No response requested.".
+- `systemd-run --scope` only wraps a new command, so it cannot hold a launcher that is a shell alias or function. A start
+  file moves its own shell instead: `busctl --user call … StartTransientUnit` with `PIDs au 1 "$$"`. The move lands when the
+  job runs, after the call returns: wait until `/proc/$$/cgroup` names the scope before starting the Agent.
+- `OOMPolicy=` exists for services from systemd 243 and for scopes from 253; an older manager refuses the whole request, so
+  pass it only after reading `systemctl --version`.
+
+## A probe that kills its CLI leaves the CLI's files, and every scan pays for them (2026-12-01, #19447)
+
+A hub machine's node used 275% CPU. Read-only sampling with inotify from another process on the same kernel (directory
+`IN_OPEN` events: no attach, no signal) showed each Claude `sessions/` directory listed ~50 times a second and all 419
+project directories ~30 times a second. Four things added up:
+
+- The Claude usage probe killed its claude right after reading, so Claude Code never removed `sessions/<pid>.json` and
+  its key file (it does on a clean exit: closing stdin ends it in about 0.5 s). 77% of 6,200 files were the probe's.
+  End a helper CLI by closing its input and waiting a moment; kill only when it does not go.
+- The probe stamped its time before it ran, and "activity since the last probe" then saw the probe's own file, so every
+  directory was probed every 5 minutes for good. When a look writes where activity is measured, time it from its end.
+  File times come from a coarse clock that can lag `time.Now` by a tick: a test sets them rather than writing "now".
+- `liveClaudes` listed, stat-ed and checked `/proc` for every file on each call (45 ms at 5,400 files). A scan over a
+  directory other programs fill should cost what its live entries cost: list it again only when its modification time
+  moves (with the racy-clean rule), and drop entries by one cheap fact about the system (the pids `/proc` lists) before
+  any per-file call. Below a few hundred files the per-file checks are cheaper: keep both ways.
+- Go's `filepath.Glob` reads every directory a wildcard matches even when the last element is a literal name
+  (`projects/*/<id>.jsonl`); `Lstat` the candidates instead (`globLiteralLast`).
+
+## Detached runner lifetime and replay
+
+Detached process hosting needs a separate lifetime boundary, not only a process group: Linux service cleanup
+reaches the entire cgroup, while Windows supervisor jobs need both explicit child breakaway and permission on
+the enclosing job. A bounded replay journal must reject an expired cursor explicitly and subscribe to live output
+under the same lock used to read the replay tail (`docs/operations/node-update.md`, "Internal runner foundation").
+
+## `IN (SELECT … LIMIT n)` over a range is quadratic once the statistics miss the rows (2026-12-01, #19453)
+
+`db.ConversationItems` picked a run of rows with an inlined `ORDER BY … LIMIT $6` CTE and returned
+`seq IN (SELECT seq FROM selected)`. For a conversation the table statistics did not know (a session created after
+the last `ANALYZE`: every new segment of a logical conversation after an engine switch) or whose newest sequence
+numbers were past the histogram, Postgres estimated a few rows and chose a nested-loop semi join that re-ran the
+LIMIT subquery for every row of the range: 19 s for the newest 80 rows of a 30,000-line segment, 81 s (29.9 M rows
+removed by the join filter) for an `after_seq` page, and `/items` answered 502 at the hub's 29.5 s with the node
+never asked (`result=deadline took=0s sent=false`, the fallback running on an expired context).
+
+- When the picked rows are one contiguous run, select their bounds once (`MATERIALIZED` CTE read through scalar
+  subqueries, i.e. init plans) and read the page as one index range scan; no estimate can make that re-run per row.
+  Test the plan with `EXPLAIN (ANALYZE, FORMAT JSON)` on a conversation inserted after `ANALYZE`
+  (`TestConversationItemsPlanStaysBoundedWithoutStatistics`): fresh statistics hide the bad plan.
+- A durable read made while a reader waits gets its own bound (`historyDurableReadTimeout`), shorter than the
+  reader's: a slow database then falls back to the source with time left instead of spending the whole deadline.
+- Postgres' own log says which statement ate the time (`canceling statement due to user request` at the
+  millisecond of each 502) when the manager's log only shows the call that came after it.
+
+## Reds only Postgres or a later hour shows: NUL map keys, fixture times near today (2026-11-29, #18274, #18276)
+
+- A map key joined with NUL came back in the failure-notice book (#18174): every save of `assistant.failure_notices`
+  failed with `22P05` and only the Postgres test showed it, as in #9755 below. Keys of anything saved as JSON use a
+  printable separator (`todo:<id>`) or the JSON tuple encoding; a Postgres-free test can marshal the saved value and
+  look for `\u0000`.
+- A fixture time near today, fed to code that reads the real clock, is a time bomb: an echo test pinned its send to
+  01:00 UTC on the day it merged, and `echoWithin` (2 h of `time.Since`) dropped the echo from 03:00 UTC on every
+  commit. Build such times from `time.Now()`, or hand the code a fixed now when it takes one (`docs/lessons/android.md`
+  has the same pitfall).
+
 ## A stale write gives way only to a newer one already written (2026-11-28, #17826)
 
 #17817 ordered the node's host refreshes so an older snapshot cannot replace a newer one (#2133): each refresh numbers
@@ -445,6 +526,35 @@ newest revision asked for, and the list is published again when its result chang
 loops are tested: hold every call to the node, check that the event is still taken, then release it and wait for the
 result (`server/internal/assistant/conversation_attention_readloop_test.go`).
 
+## state.put wrote the Store on the node's only RPC read loop (2026-11-28, #17251)
+
+`(*Machine).onEvent` handled `state.put` by calling `PutNodeSession` directly on the goroutine `rpc.Peer.Serve` uses
+for its single read loop (`Peer.OnEvent` runs in place). `storeCtx` bounded each call to `nodeStoreWait` (10 s), but
+not a run of calls: while the Store was stalled, consecutive `state.put` events each spent their budget in series, so
+for about a minute the loop read neither the node's replies nor its next requests, and that one connection's `ping`
+and `assistant.send` calls timed out together while another machine's ping on the same host stayed in milliseconds. A
+per-call timeout only caps one event; it does not decouple reply dispatch from Store latency.
+
+Keep event admission to parse, validate, log and enqueue, and give each Machine one state writer
+(`server/internal/devices/machine_state_writer.go`): a FIFO of distinct sessions, newest complete state wins per
+session, carrying a pending `CreationID` / `Incarnation` forward when the replacement omits it, bounded backoff that
+retains the newest pending value, and a bounded drain when the Machine context ends. Do not spawn one write goroutine
+per event: it loses cross-session order and bounds nothing. Store I/O takes neither `m.mu` nor `eventRetire`. A bare
+`Machine` without a run context (focused unit tests calling `onEvent` directly) keeps the old bounded inline write and
+its synchronous outcome semantics; every serving production Machine has its context installed before its connection
+serves. Prove the decoupling with a real `net.Pipe` + `rpc.Peer.Serve` test that blocks the first `PutNodeSession` on a
+gate and checks the following reply is dispatched while the gate is still held
+(`server/internal/devices/stateput_readloop_test.go`); the old synchronous code fails that assertion deterministically
+at the reply deadline, not by a wall-clock margin.
+
+Moving the write off the read loop also took away a guarantee readers relied on (#17974): a `state.load` sent after a
+`state.put` on the same connection used to read it. The node checks a stop cause that way before it closes anything
+(`saveStopCause`, `stop_provenance.go`: a miss refuses the stop with `stop_not_saved`), and the share creation receipt
+must be in the Store once a later request is answered. Before taking a write off a path, list who reads what it wrote
+next and keep that order. Here `state.load`, a request rpc already serves on its own goroutine, waits for the writer
+(`flushed`) for at most one Store call budget, so the read loop still never waits on the Store
+(`server/internal/devices/stateload_fence_test.go`).
+
 ## App connection bookkeeping uses ordered background snapshots (2026-11-15, #6889)
 
 `client_hello` and `register_phone` also waited in the app connection's read loop: `hub.client_apps` did a settings
@@ -499,13 +609,17 @@ Legacy images cannot consume a retained run lock: require their explicit handove
 Measure actual RPC waiting separately from signal-to-readiness: preflight and idle-process drain can take time while requests
 still succeed. Online flags and successful retries alone do not prove uninterrupted blue-green transport.
 
-## A preference clients report is not "the last one wins" (#5238)
+## A client preference is not the account language (#5238, #18161)
 
 The user language was whatever full-role client sent `client_hello.locale` last. An English test simulator paired with
-a real hub, or simply an English Mac next to a Chinese iPhone, flipped it at every reconnect, and with it the Inbox
-summaries, folder names, the assistant's answers and pushes. Connecting is not choosing: remember what each device
-last reported and take only a device's own change (`server/internal/hub/locale.go`, `docs/protocol/i18n.md` "Protocol:
-telling hub the language"). Apply the same rule to any hub-wide value inferred from what several devices report.
+a real hub, or an English Mac next to a Chinese iPhone, flipped it at every reconnect, and with it the Inbox summaries,
+folder names, the assistant's answers and pushes. #5238 stopped unrelated devices from taking turns replacing it, but a
+known device's own locale change could still move the account-wide value. #18161 made the boundary explicit:
+`client_hello.locale` may seed `user_locale` only when it has never been stored; after that it scopes copy to that
+request or connection. Only the explicit `/api/v1/settings/account-language` setting changes the account language,
+generated instructions, and server-initiated notifications (`server/internal/hub/locale.go`, `locale_http.go`,
+`docs/protocol/i18n.md` "Protocol: telling hub the language"). Apply the same rule to any hub-wide value inferred from
+what several devices report: do not let a passive client report own an account-wide setting.
 
 ## Extension feature strings are not transport authority (#5258)
 
@@ -1195,6 +1309,13 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 - A test that asserts the cleanup on disk first has to wait for the work in flight. A refused sync can still create a file and remove it a moment later, and a glob can catch it in between. Running a sync first does the waiting, because syncs share a lock per machine.
 - Keep a test that reaches the check that decides. An early check of the same condition outside the lock (here, before building the package) refused every stale snapshot first. With the locked check deleted, the test still passed 1,000 of 1,000. Without the early check, deleting the locked one fails the test 1,000 of 1,000. An optimisation for a rare race is not worth hiding the check that matters.
 
+## Batch answers bind to the question the owner saw (#19908)
+
+Copy both the ask ID and the time it was asked into each answer. A replacement question can offer the same options.
+Use the single-task answer path for each item so the round is checked under the existing action lock and against the
+durable ask. Exercise the gap between a persisted replacement and its publication to the Manager as well as callbacks
+with stale inputs.
+
 ## Shared bot identities across managers (2026-11-06, #5826)
 
 - Compare each manager's extension report before merging away ownership. Ignore repeated identities within one manager, empty identities, and managers removed from the roster. Offline reports describe the last known configuration, not confirmed live connections.
@@ -1661,6 +1782,9 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 - **`sync.Once` lazy state**: tests changing fields before first read have them overwritten by subsequent `Once` initialization. Initialize once before modifying.
 - **Private addresses in tests**: `privacy_check.py` rejects private IPv4 literals (except documentation ranges like 192.0.2.0/24). Construct numbers for private-address tests
   (`netip.AddrFrom4`, `ip4` in `ingress_test.go` / `admin_test.go`); don't write literals in comments either.
+- **Explicit Admin extension targets** (#17994). `Header.Get` returns an empty value for both empty and absent
+  selectors, and `URL.Query` drops malformed pairs. Use header values and check query parsing errors before consulting
+  the default assistant. Put the same extension ID on two test assistants so a routing mistake is visible.
 - **`curl … | sh` can ask questions**: stdin contains the script; read `/dev/tty` (`(: </dev/tty) 2>/dev/null` checks terminal availability, absent in CI / cron).
   Test interactive branches locally with `script -q /dev/null <command>` for a pty, feeding answers through stdin.
 
@@ -2425,6 +2549,26 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 
 `pgxpool.Pool.Close` waits until every acquired connection is released. A test that holds one (an advisory lock on a connection of its own, `KeyRotationLock`) and then fails with `t.Fatal` runs its deferred `Close` before anything releases the connection, and hangs until the 10-minute test timeout, with no output. Release a held connection in a `defer` registered after the pool's `Close` (deferred calls run last-in first-out), and wait for the backends of a closed pool to leave `pg_stat_activity` by polling, not with a fixed sleep. Also, the hub and manager migration sets share a table (`sent_messages`, created in both before the split): "does this database have the hub's tables" must test the hub set minus the manager set (`db.hubOnlyTables`), or every manager database looks like the hub's.
 
+## Take the cutover snapshot after the last shutdown write (#19841)
+
+- Stopping HTTP and manager admission does not stop the Hub's final event-log handoff. Use a writer acknowledgement
+  after the final writes and the pool close. Require it again in the candidate, since the Edge can time out and kill
+  the previous slot. The disposable PostgreSQL drill restores the event log and a Manager row written on shutdown.
+- A standalone Manager cannot follow a package until the Hub confirms it. Waiting for that Manager's machines
+  before clearing the Hub's pending marker can deadlock the switch. The Hub's controlled confirmation retains
+  its built-in dependencies. Each standalone Manager supervises its own stopped database and confirms afterward.
+
+## Read the migration receipt after waiting for the lock (#19841)
+
+A repeatable-read transaction can take its snapshot while waiting in `pg_advisory_xact_lock` and miss the previous installer's commit. Controlled migrations use explicit `READ COMMITTED` and read the ledger in a separate statement after acquiring the lock. The waiting installer then sees the committed receipt and returns it before running the transform.
+
+## Reserve controlled rollback before restoring a program (#19841)
+
+A watchdog can read a pre-commit attempt just as the candidate is about to commit. The two paths take the same
+install journal lock and persist either the rollback claim or `may_commit` before acting. A subsequent process
+can resume the winning transition by attempt ID. Keep the local recovery checklist beside the journal so the
+operator still has the backup and program locations if the journal cannot be read.
+
 ## Notification choices must bind to complete, current options (#5113)
 
 - Display text is not answer data: an alert may clip labels that a runtime would silently accept as a custom answer. Carry complete labels separately, submit indexes with a revision, and map them to the current card's labels before forwarding through resolve. Hash an unambiguous encoding such as JSON; NUL-separated labels collide structurally when a label contains NUL.
@@ -2707,6 +2851,8 @@ staged fixture from the package directory, check refreshed contents, and reject 
 ## A node error without a code reads as "the hub is down" (2026-11-10, #1888)
 
 A node method that answers a refusal with a plain `errors.New` / `fmt.Errorf` has no code, so `apierr.Call` treats it as `internal` and the hub answers 502 with the generic `rpc-errors.failed` summary; the real reason survives only in `detail`, which no client shows. Web words every 502 as "the hub can't respond right now", iOS and Android show "The request could not be completed": a dirty worktree or a missing upstream looked like a broken hub. A refusal the user can act on goes out as `refusal(code, english message, data)`, its code goes into `rpcFailureKeys` with a summary in every `rpc-errors` locale (name `{reason}` there to keep git's or the program's own words), and the hub then answers a 409 in the client's language. Success texts follow the same rule: answer a code (`outcome`) the clients put into their own strings, and keep an English `message` for older clients.
+
+An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`, `file.chunk`, thumbnails, `fs.list`, `fs.find`, `machine.files.*`) handed back `lstat …: no such file or directory` as it was, so a file a conversation linked and someone since deleted opened as "The service couldn't complete this request. Try again later. (HTTP 502)". A read of a path that is not there, or under a folder that is not, goes out as `not_found` (`readMissing`, node/files.go), which the hub answers 404 and the apps word as a file that is gone. Tag it where the asked path is looked up, not around a whole method that also runs other programs (thumbnails, conversions): their own missing temp folder or tool is not the user's file.
 
 ## Hot paths: a list encoded whole for each of its readers, a handler built for each request (2026-11-10, #2997)
 
@@ -3298,3 +3444,37 @@ built-in connection, give its sessions an authority (here Orca's own update read
 the connection by something only the node knows (the bridge's hello instance), never by its runtime id or a zero peer
 PID. A test fixture with its own runtime registry does not show this: in production `n.runtimes` is the runtime
 host's registry (`node/runtimehost.go`).
+
+## Canonical to-do state during rolling upgrades (#18463)
+
+A legacy manager can still change a to-do after a canonical state is written. Keep the source facts for each state
+axis with the new value and compare them on read. Use the same to-do-first row lock order as repository binding writes
+before checking the repository revision, and lock the supervision row before writing its new round.
+
+Verification outside the transaction must carry the revision it checked into the final write. A fresh read of the
+revision at commit time alone can accept an earlier set of links. The regression edits a link during a forge lookup
+and checks that the original acceptance leaves the to-do open. On writes returning completion timestamps directly,
+round them to database precision so a reload still recognizes the same receipt or failure round.
+
+Persist an execution guard with work that can be applied after a restart, including saved judgments and a direct
+launch's creation receipt. A task may enter another run under the same ID. Reading its current epoch at replay
+time gives the old result the new run's identity.
+
+An observation can wait behind a topology transaction and arrive after an upstream reopen. Bind blocker writes
+to the edge epoch and the observed completion under ordered to-do row locks. Lock ordering prevents deadlocks
+among overlapping edits. A dependency cycle can also arise from disjoint concurrent edits, so graph changes
+serialize before checking reachability. The wake receipt and its settlement commit together.
+
+- Turning a wire map into a generated struct changes the bytes even when every value stays (typed core P4b,
+  #15397). `encoding/json` writes a `map[string]int` in key order and a struct in field order, so `TodoCounts.sections`
+  would have moved from `can_wait, done, …` to `needs_you, can_wait, …`, changing manager answers and the ETags hashed
+  from them. Semantic fixture comparisons (decode, then `reflect.DeepEqual`) do not notice; keep the old order with a
+  `MarshalJSON` (`assistantwire/todo_counts_sections.go`) and pin the exact bytes in a test.
+
+## Claim rollback before touching any previous program (#19841)
+
+An Edge can outlive many Hub updates and a Watchdog runs code from the previous program. Both need the install
+journal's verdict before restoring any bytes, even if the new program failed before health or exited without a
+message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
+material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
+rollback path.

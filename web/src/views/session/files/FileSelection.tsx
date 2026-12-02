@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { t } from "../../../i18n";
-import { commentKey } from "../../../lib/comment-target";
-import { rangeLabel } from "../../../lib/comments";
+import { readElementBounds, sameBounds } from "../../../lib/comment-marks";
+import { addCodeComment, commentKey } from "../../../lib/comment-target";
+import { codeQuote, diffPick, rangeLabel, type DiffScope } from "../../../lib/comments";
 import { addQuote } from "../../../lib/drafts";
+import type { DiffLine } from "../../../lib/files";
 import { closePanel, type Panel } from "../../../lib/panel";
 import { composing } from "../../../lib/send-history";
 import { focusKind } from "../../../lib/shortcuts";
 import { mediaMatches, NARROW } from "../../../lib/viewport";
-import type { CommentBarAnchor } from "../../chat/CommentBar";
+import { scrollBehavior } from "../../../ui/stream/motion";
+import type { CommentBarAnchor, CommentBarBounds } from "../../chat/CommentBar";
 import { CommentBarOverlay, preloadCommentBar } from "../../chat/CommentBarOverlay";
+import { diffName } from "../../chat/CommentCard";
 
 export type FileCommentTarget = Omit<Extract<Panel, { kind: "file" }>, "kind" | "line" | "to" | "navigationId">;
 
@@ -16,10 +20,12 @@ interface FileSelectionDraft {
   key: string;
   doc: Document;
   text: string;
+  range: Range;
   line?: number;
   to?: number;
+  diff?: NonNullable<ReturnType<typeof diffPick>>;
   location: string;
-  anchor: CommentBarAnchor;
+  anchor: CommentBarAnchor | null;
   focused: boolean;
 }
 
@@ -62,6 +68,24 @@ function selectedCode(range: Range, lines: readonly string[], maxWidth: number) 
   return { text, line: first, to: last };
 }
 
+function sameAnchor(a: CommentBarAnchor | null, b: CommentBarAnchor | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.x === b.x && a.top === b.top && a.bottom === b.bottom;
+}
+
+function selectionRectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
+  const rects = typeof range.getClientRects === "function" ? range.getClientRects() : [];
+  const first = rects[0];
+  const last = rects[rects.length - 1];
+  if (!first || !last) return null;
+  const x = last.right;
+  const top = first.top;
+  const bottom = last.top + last.height;
+  if (bottom <= bounds.top || bottom > bounds.bottom || x < bounds.left || x > bounds.right) return null;
+  return { x: (last.left + last.right) / 2, top, bottom };
+}
+
 function sameDraft(a: FileSelectionDraft | null, b: FileSelectionDraft): boolean {
   return Boolean(
     a &&
@@ -70,26 +94,34 @@ function sameDraft(a: FileSelectionDraft | null, b: FileSelectionDraft): boolean
     a.line === b.line &&
     a.to === b.to &&
     a.location === b.location &&
-    a.anchor.x === b.anchor.x &&
-    a.anchor.top === b.anchor.top &&
-    a.anchor.bottom === b.anchor.bottom,
+    sameAnchor(a.anchor, b.anchor),
   );
 }
 
-/** Offer a floating comment bar for text selected in the file viewer. */
-export function FileSelection({ view, file, lines, source, maxWidth = Infinity }: {
+/** Offer a floating comment bar for text selected in a file or diff. */
+export function FileSelection({ view, file, lines, source, maxWidth = Infinity, diff }: {
   view: RefObject<HTMLElement | null>;
   file: FileCommentTarget;
   lines?: readonly string[];
   source?: boolean;
   maxWidth?: number;
+  diff?: { rows: readonly DiffLine[]; scope: DiffScope };
 }) {
   const { mid, sid, cwd, path } = file;
+  const diffRows = diff?.rows;
+  const scope = diff?.scope;
+  const sourceLines = useMemo(() => diffRows ? diffRows.map((row) => row.text) : lines, [diffRows, lines]);
   const [draft, setDraft] = useState<FileSelectionDraft | null>(null);
   const draftRef = useRef<FileSelectionDraft | null>(null);
   draftRef.current = draft;
   const draftNoteRef = useRef("");
   const barInputRef = useRef<HTMLTextAreaElement>(null);
+  const [paneBounds, setPaneBounds] = useState<CommentBarBounds | null>(null);
+
+  const syncBounds = useCallback(() => {
+    const next = readElementBounds(view.current);
+    setPaneBounds((prev) => (sameBounds(prev, next) ? prev : next));
+  }, [view]);
 
   const hide = useCallback(() => {
     draftNoteRef.current = "";
@@ -97,16 +129,52 @@ export function FileSelection({ view, file, lines, source, maxWidth = Infinity }
     setDraft(null);
   }, []);
 
+  const reposition = useCallback(() => {
+    const root = view.current;
+    if (!root) return;
+    const bounds = root.getBoundingClientRect();
+    const nextBounds = bounds.width > 0 && bounds.height > 0 ? { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom } : null;
+    setPaneBounds((prev) => (sameBounds(prev, nextBounds) ? prev : nextBounds));
+    const cur = draftRef.current;
+    if (!cur) return;
+    const nextAnchor = cur.range.startContainer.isConnected && cur.range.endContainer.isConnected
+      ? selectionRectInBounds(cur.range, bounds)
+      : null;
+    if (!nextAnchor && !cur.focused && draftNoteRef.current === "") {
+      hide();
+    } else {
+      setDraft((prev) => (prev && !sameAnchor(prev.anchor, nextAnchor) ? { ...prev, anchor: nextAnchor } : prev));
+    }
+  }, [view, hide]);
+
+  const jumpToDraft = useCallback(() => {
+    const cur = draftRef.current;
+    if (!cur) return;
+    if (cur.range.startContainer.isConnected) {
+      const target =
+        cur.range.startContainer.nodeType === Node.ELEMENT_NODE
+          ? (cur.range.startContainer as Element)
+          : cur.range.startContainer.parentElement;
+      target?.scrollIntoView?.({ block: "center", behavior: scrollBehavior() });
+    }
+    requestAnimationFrame(reposition);
+  }, [reposition]);
+
   const save = useCallback((note: string) => {
     const selection = draftRef.current;
     hide();
     if (!selection || commentKey(mid, sid) !== selection.key) return;
     const { key, doc, text, line, to, location } = selection;
-    const panel = { kind: "file" as const, path, line, to, mid, sid, cwd };
     doc.getSelection()?.removeAllRanges();
-    addQuote(key, { text, comment: { body: note, file: { location, panel } } }, false);
+    if (selection.diff && scope) {
+      const { from, to, old, lines } = selection.diff;
+      addCodeComment(key, codeQuote({ file: path, path, from, to, old, lines, diff: scope, lang: "diff", mid, sid, cwd }), note);
+    } else {
+      const panel = { kind: "file" as const, path, line, to, mid, sid, cwd };
+      addQuote(key, { text: sourceLines ? text : text.trim(), comment: { body: note, file: { location, panel } } }, false);
+    }
     if (mediaMatches(NARROW)) closePanel();
-  }, [mid, sid, cwd, path, hide]);
+  }, [mid, sid, cwd, path, scope, sourceLines, hide]);
 
   const keepOrHide = useCallback(() => {
     const note = draftNoteRef.current.trim();
@@ -122,37 +190,42 @@ export function FileSelection({ view, file, lines, source, maxWidth = Infinity }
     let raf = 0;
     let dragging = false;
     const read = () => {
-      if (draftRef.current?.focused || (draftRef.current && draftNoteRef.current !== "")) return;
+      if (draftRef.current?.focused || (draftRef.current && draftNoteRef.current !== "")) {
+        reposition();
+        return;
+      }
       const key = commentKey(mid, sid);
       const sel = doc.getSelection();
       if (!key || dragging || !sel || sel.isCollapsed || !sel.rangeCount) return hide();
       const range = sel.getRangeAt(0);
       if (!root.contains(range.commonAncestorContainer)) return hide();
-      const code = lines && selectedCode(range, lines, maxWidth);
-      const text = lines ? code?.text : sel.toString().trim();
+      const code = sourceLines && selectedCode(range, sourceLines, maxWidth);
+      const text = sourceLines ? code?.text : sel.toString();
       if (!text?.trim()) return hide();
-      const rects = range.getClientRects();
-      const first = rects[0];
-      const last = rects[rects.length - 1];
-      if (!first || !last) return hide();
+      const pickedDiff = diffRows && code ? diffPick(diffRows, code.line - 1, code.to - 1) : null;
+      if (diffRows && !pickedDiff) return hide();
       const bounds = root.getBoundingClientRect();
-      const x = last.right;
-      const top = first.top;
-      const bottom = last.top + last.height;
-      if (bottom <= bounds.top || bottom > bounds.bottom || x < bounds.left || x > bounds.right) return hide();
+      const anchor = selectionRectInBounds(range, bounds);
+      if (!anchor) return hide();
+      const nextBounds = bounds.width > 0 && bounds.height > 0 ? { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom } : null;
+      setPaneBounds((prev) => (sameBounds(prev, nextBounds) ? prev : nextBounds));
       const label = path.replaceAll("\r", "\\r").replaceAll("\n", "\\n");
       const line = source ? code?.line : undefined;
       const to = source ? code?.to : undefined;
-      const location = line === undefined ? label : `${label}:${rangeLabel(line, to ?? line)}`;
+      const location = pickedDiff && scope
+        ? `${label}:${rangeLabel(pickedDiff.from, pickedDiff.to)} · ${diffName(scope)}`
+        : line === undefined ? label : `${label}:${rangeLabel(line, to ?? line)}`;
       void preloadCommentBar().catch(() => {});
       const next: FileSelectionDraft = {
         key,
         doc,
         text,
+        range: range.cloneRange(),
         line,
         to,
+        diff: pickedDiff ?? undefined,
         location,
-        anchor: { x: (last.left + last.right) / 2, top, bottom },
+        anchor,
         focused: false,
       };
       setDraft((prev) => (sameDraft(prev, next) ? prev : next));
@@ -164,7 +237,7 @@ export function FileSelection({ view, file, lines, source, maxWidth = Infinity }
     const down = (e: PointerEvent) => {
       const target = e.target as Element | null;
       if (target?.closest?.("[data-comment-bar]")) return;
-      dragging = Boolean(target && root.contains(target));
+      dragging = Boolean(target && root.contains(target) && !target.closest?.("[data-gutter]"));
       if (!draftRef.current?.focused && draftNoteRef.current === "") hide();
     };
     const up = () => {
@@ -195,17 +268,34 @@ export function FileSelection({ view, file, lines, source, maxWidth = Infinity }
       doc.removeEventListener("scroll", soon, true);
       window.removeEventListener("resize", soon);
     };
-  }, [view, lines, source, maxWidth, mid, sid, path, hide]);
+  }, [view, sourceLines, source, maxWidth, diffRows, scope, mid, sid, path, hide, reposition]);
+
+  const draftOpen = Boolean(draft);
+  useEffect(() => {
+    if (!draftOpen) return;
+    syncBounds();
+    const root = view.current;
+    const ro = root && typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => {
+      syncBounds();
+      reposition();
+    }) : null;
+    if (ro && root) ro.observe(root);
+    return () => ro?.disconnect();
+  }, [draftOpen, view, syncBounds, reposition]);
 
   return draft && (
     <CommentBarOverlay
       anchor={draft.anchor}
+      bounds={paneBounds}
       context={draft.location}
       showContextOnDesktop
       inputRef={barInputRef}
       autoFocus={draft.focused}
       shortcutHint="C"
+      selectionText={draft.text}
       onInputFocus={() => setDraft((d) => (d && !d.focused ? { ...d, focused: true } : d))}
+      onInputBlur={() => setDraft((d) => (d && d.focused ? { ...d, focused: false } : d))}
+      onJumpToSource={draft.anchor ? undefined : jumpToDraft}
       onDraftChange={(next) => {
         draftNoteRef.current = next;
       }}

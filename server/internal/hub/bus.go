@@ -117,6 +117,7 @@ type busState struct {
 	stopping bool
 	// Tests shorten these; zero is the protocol's (internal/bus).
 	pingEvery, pingTimeout, helloTimeout time.Duration
+	maxMessage                           int
 	// idents keeps the identities instead of h.store (tests without Postgres).
 	idents busStore
 	// storeErrLog throttles the line for a token lookup the store did not answer; storeDown is until when (UnixNano)
@@ -157,6 +158,8 @@ type busConn struct {
 
 	// mutesSettled: its first word after the handshake was heard, and the mutes went once more (fleet_link.go).
 	mutesSettled atomic.Bool
+	// pinsSettled: likewise, for the hub's pins (fleet.pins, pinsSettle).
+	pinsSettled atomic.Bool
 	// clientsSettled: likewise, and it was told what the apps can take (fleet.clients, clientsSettle).
 	clientsSettled atomic.Bool
 
@@ -205,6 +208,8 @@ type busPresence struct {
 	// Features are the loaded built-in modules' flags to expose through the hub hello.
 	Features []string  `json:"features,omitempty"`
 	Since    time.Time `json:"since"`
+	// tasksKernel is the opt-in from the latest accepted snapshot on this connection.
+	tasksKernel bool
 }
 
 // close sends the close frame saying why; the read loop then ends the connection.
@@ -323,16 +328,22 @@ func (h *Hub) serveBus(w http.ResponseWriter, r *http.Request) {
 	// close frame.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	limit := h.busMaxMessage()
 	conn := bus.NewConn(ctx, ws)
 	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ") // the one busCaller took
 	c := &busConn{ident: ident, proofKey: extwire.ProofKey(tok), ws: ws, peer: rpc.New("h", conn), helloed: make(chan struct{})}
+	c.peer.ReadLimit = limit
+	c.peer.WriteLimit = limit
+	c.peer.OnWriteRejected = func(kind, op string, size, max int) {
+		h.logf("bus: [%s] rejected outgoing %s %s: %d bytes (limit %d)", ident.ID, kind, op, size, max)
+	}
 	// A card the hub's own feature asks (fleet.ask) is withdrawn when that feature stops waiting (a tool call whose
 	// caller went away, #2597). So is what the manager does for one of the hub's features (extensions.hub_call): a
 	// persona_settings change of one of its own settings is a card it holds and a change it makes, and untold it kept
 	// the card up and made the change on a later approval, after the assistant had heard the call failed (#5907). A
 	// devices.file_call's long file copy / zip likewise stops when the hub's caller goes away (#6113). Ordinary
 	// devices.call methods run on: their node may not support cancellation, so stopping the manager would be ambiguous.
-	c.peer.Cancels = map[string]bool{assistantwire.MethodFleetAsk: true, assistantwire.MethodFleetAskPrepared: true, extwire.MethodHubCall: true, devicewire.MethodFileCall: true, devicewire.MethodRetireCall: true}
+	c.peer.Cancels = map[string]bool{assistantwire.MethodFleetAsk: true, assistantwire.MethodFleetAskPrepared: true, extwire.MethodHubCall: true, devicewire.MethodFileCall: true, devicewire.MethodRetireCall: true, devicewire.MethodReadCall: true}
 	c.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		return h.busRequest(ctx, c, method, params)
 	}
@@ -371,6 +382,13 @@ func durationOr(d, def time.Duration) time.Duration {
 	return def
 }
 
+func (h *Hub) busMaxMessage() int {
+	if h.bus.maxMessage > 0 {
+		return h.bus.maxMessage
+	}
+	return bus.MaxMessage
+}
+
 // busRequest is the connection's dispatcher: its handshake, then busMethods on the current connection only.
 func (h *Hub) busRequest(ctx context.Context, c *busConn, method string, params json.RawMessage) (any, error) {
 	if len(params) == 0 || string(params) == "null" {
@@ -383,6 +401,7 @@ func (h *Hub) busRequest(ctx context.Context, c *busConn, method string, params 
 		return nil, &rpc.Error{Code: bus.CodeStaleConnection, Message: "say " + busHello + " on the current connection first"}
 	}
 	h.mutesSettle(c)
+	h.pinsSettle(c)
 	h.clientsSettle(c)
 	fn, ok := busMethods[method]
 	if !ok {
@@ -396,6 +415,7 @@ func (h *Hub) busEvent(c *busConn, event string, params json.RawMessage) {
 		return // before the handshake, or replaced: not heard
 	}
 	h.mutesSettle(c)
+	h.pinsSettle(c)
 	h.clientsSettle(c)
 	if f := busEvents[event]; f != nil {
 		f(h, c, params)
@@ -538,6 +558,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	if old == c {
 		prevPresence = c.presence
 		p.Since = prevPresence.Since
+		p.tasksKernel = prevPresence.tasksKernel
 	}
 	h.bus.current[c.ident.ID] = c
 	c.presence = p
@@ -570,6 +591,9 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 		h.devicesConnected(c.ident.ID)    // its first report: the sessions the apps watch, watched again (devices_reports.go)
 		if _, ok := h.mutesEvent(); !ok { // not in the hello's answer: handed over once they can be read (fleet_link.go)
 			go h.mutesRetry(c.ident.ID)
+		}
+		if _, ok := h.pinsEvent(); !ok { // likewise for pins (fleet_link.go)
+			go h.pinsRetry(c.ident.ID)
 		}
 	}
 	return nil
@@ -739,7 +763,7 @@ func (c *busConn) Call(ctx context.Context, method string, params, out any) erro
 	switch {
 	case errors.Is(err, rpc.ErrDropped):
 		return fmt.Errorf("%s: %w", c.ident.ID, errBusDropped)
-	case errors.Is(err, rpc.ErrClosed):
+	case errors.Is(err, rpc.ErrClosed), errors.Is(err, rpc.ErrSuspended):
 		return fmt.Errorf("%s: %w", c.ident.ID, errBusOffline)
 	}
 	return err
@@ -752,6 +776,16 @@ func (h *Hub) notifyBus(id, event string, params any) error {
 		return fmt.Errorf("%s: %w", id, errBusOffline)
 	}
 	return c.peer.Notify(event, params)
+}
+
+// notifyBusContext is notifyBus that stops waiting for the connection's writer once ctx ends: the event is then not
+// written at all (rpc.NotSent). The writer checks ctx once more when it is free; a line it has begun is written.
+func (h *Hub) notifyBusContext(ctx context.Context, id, event string, params any) error {
+	c := h.busConnOf(id)
+	if c == nil {
+		return fmt.Errorf("%s: %w", id, errBusOffline)
+	}
+	return c.peer.NotifyContext(ctx, event, params)
 }
 
 // busHangUp closes every open connection of identity id, with code and reason, and the relays it took

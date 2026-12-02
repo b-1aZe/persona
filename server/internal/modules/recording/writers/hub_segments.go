@@ -84,16 +84,21 @@ func (e *engine) HubTranscriptPutWithTiming(rawID, pass string, timing Transcrip
 		return 0, err
 	}
 	if chars := recordChars(record); chars != r.Chars {
+		conv := r.Conv
 		r.Chars = chars
 		planMinutes(r)
-		if err := st.putEntity(KindRecording, r.ID, r, &r.Tagging, false); err != nil {
+		if err := st.putEntity(KindRecording, string(r.ID), r, &r.Tagging, false); err != nil {
 			return h.Rev, err
 		}
+		r.Conv = conv
 	}
-	if parts, err := e.recomputeSpeakersLocked(r, 0); err != nil {
+	if parts, minChanged, err := e.recomputeSpeakersLocked(r, 0); err != nil {
 		e.logf("recording %s: speakers recompute after hub transcript: %v", id, err)
 	} else {
 		spParts = parts
+		if minChanged {
+			st.notify(KindRecording, id, "summary")
+		}
 	}
 	st.notify(KindRecording, id, "messages")
 	e.index(KindRecording, id, r.Name, r.Tagging, r.OneLine, r.StartedAt)
@@ -105,13 +110,13 @@ func (e *engine) HubTranscriptPutWithTiming(rawID, pass string, timing Transcrip
 func (s *store) putHubLocked(r *Recording, pass string, timing TranscriptTiming, segs []RecordingSegment) (HubTranscript, []RecordingSegment, error) {
 	s.recFilesMu.Lock()
 	defer s.recFilesMu.Unlock()
-	if err := s.recoverRecordingLocked(r.ID); err != nil {
+	if err := s.recoverRecordingLocked(string(r.ID)); err != nil {
 		return HubTranscript{}, nil, err
 	}
-	if !s.photosHereLocked(r.ID) || s.trimmedLocked(r.ID) {
+	if !s.photosHereLocked(string(r.ID)) || s.trimmedLocked(string(r.ID)) {
 		return HubTranscript{}, nil, ErrNotFound
 	}
-	h, err := s.readHubLocked(r.ID)
+	h, err := s.readHubLocked(string(r.ID))
 	if err != nil {
 		// Unreadable: replaced, its revision counted on from the time (above any it can have had).
 		h = HubTranscript{Rev: time.Now().Unix()}
@@ -127,16 +132,16 @@ func (s *store) putHubLocked(r *Recording, pass string, timing TranscriptTiming,
 	if err != nil {
 		return HubTranscript{}, nil, err
 	}
-	if err := s.writeRecordingFile(s.path(KindRecording, r.ID, hubSegmentsFile), append(raw, '\n')); err != nil {
+	if err := s.writeRecordingFile(s.path(KindRecording, string(r.ID), hubSegmentsFile), append(raw, '\n')); err != nil {
 		return HubTranscript{}, nil, err
 	}
-	device, err := s.diskSegmentsLocked(r.ID)
+	device, err := s.diskSegmentsLocked(string(r.ID))
 	if err != nil {
 		return h, nil, err
 	}
 	record := s.TranscriptOfRecord(true, device, segs)
 	md := []byte(s.renderTranscript(r, record))
-	return h, record, s.writeRecordingFile(s.path(KindRecording, r.ID, "transcript.md"), md)
+	return h, record, s.writeRecordingFile(s.path(KindRecording, string(r.ID), "transcript.md"), md)
 }
 
 // diskSegmentsLocked is recording id's segments.json as committed. The caller holds recFilesMu and recovered it.
@@ -190,22 +195,22 @@ func (e *engine) repairRecord(r *Recording) (bool, error) {
 		return false, nil
 	}
 	st.recFilesMu.Lock()
-	if err := st.recoverRecordingLocked(r.ID); err != nil {
+	if err := st.recoverRecordingLocked(string(r.ID)); err != nil {
 		st.recFilesMu.Unlock()
 		return false, err
 	}
-	if !st.photosHereLocked(r.ID) || st.trimmedLocked(r.ID) {
+	if !st.photosHereLocked(string(r.ID)) || st.trimmedLocked(string(r.ID)) {
 		st.recFilesMu.Unlock()
 		return false, nil
 	}
-	device, err := st.diskSegmentsLocked(r.ID)
+	device, err := st.diskSegmentsLocked(string(r.ID))
 	if err != nil {
 		st.recFilesMu.Unlock()
 		return false, err
 	}
 	record := st.recordLocked(r, device)
 	want := st.renderTranscript(r, record)
-	path := st.path(KindRecording, r.ID, "transcript.md")
+	path := st.path(KindRecording, string(r.ID), "transcript.md")
 	changed := false
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != want {
 		if err := st.writeRecordingFile(path, []byte(want)); err != nil {

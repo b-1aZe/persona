@@ -4,9 +4,9 @@
 import { OwnerMark } from "./OwnerMark";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { currentListViewKey, listViewCache, useListViewKey } from "../../lib/list-view-cache";
-import { enc, errorText, isAbort } from "../../lib/api";
+import { errorText, isAbort } from "../../lib/api";
 import { OfflineState, useShownOffline } from "../ManagerParts";
-import { defaultManager, otherManager, pinManagerAt, useChosenManager } from "../../lib/manager-choice";
+import { defaultManager, otherManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useStore } from "../../lib/store";
@@ -18,14 +18,16 @@ import {
   asksFirst, choiceLabel, clearExtensionSecret, entryID, entryItems, entryKey, fieldLabel, fieldPath, fieldTitle, isEntryList, listItems, listExtensionsInfo, listSummary,
   placeholder, extensionDetail, extensionState, extensionTone, pointText, runNote, same, secretState, setupSecret, setContribution, setExtensionEnabled,
   channelOf, machineStatus, nodeProgramStatus, pickerChoices, sandboxState, saveFooter, setExtensionAutoUpgrade, setExtensionSecret, sourceText, stateLine, valueAt,
-  removeHandoffRule, setExtensionSecretReference, permissionDetail, permissionTitle, type HandoffRule, type SecretUser,
+  removeHandoffRule, revokeImpliedEvents, setExtensionSecretReference, permissionDetail, permissionTitle, type HandoffRule, type SecretUser,
   type HubExtension, type HubExtensionDetail, type Json, type JsonObject, type ExtensionField, type ExtensionNodeState, type ExtensionSandbox, type ExtensionSecret,
   type ExtensionPermission, type PickerLauncher,
 } from "../../lib/extensions";
 import { loadLaunchers } from "../../lib/launcher-list";
 import { hubHasExt } from "../../lib/extension-api";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
+import { assistantAdminUrl, currentAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
+import { SEARCHABLE_SELECT_THRESHOLD, SearchableSelect } from "../../ui/SearchableSelect";
 import { TriageRuleField } from "../../ui/TriageRuleField";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { ExtensionDownloads, packageDownloads } from "../../ui/ExtensionDownloads";
@@ -34,6 +36,7 @@ import { ChannelLink } from "./Channels";
 import { ConnectorExternalSourceSettings } from "../../features/external-sources/ExternalSourceSettingsEntry";
 import { MarketCatalog, MarketItem, Markets, PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
 import { ExtensionSettingsPage } from "./ExtensionSettingsPage";
+import { ExtensionSetupGuideDialog, hasSetupGuideSteps, SetupGuideButton } from "./ExtensionSetupGuideDialog";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { ExtensionUI } from "./ExtensionView";
 import { ExtensionConnectorInbox } from "./HubConnector";
@@ -74,10 +77,12 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
   prefill?: JsonObject;
 }) {
   const r = extensionsRoute(open);
-  const go = (to: Parameters<typeof routeSub>[0]) => onOpen(routeSub(to));
+  const current = useShownManager();
+  const owner = ("manager" in r ? r.manager : undefined) ?? scope;
+  const routeOwner = owner === current ? undefined : owner;
+  const go = (to: Parameters<typeof routeSub>[0]) => onOpen(routeSub("id" in to ? { ...to, manager: routeOwner } : to));
   // what is installed from a market goes to the current assistant (none: the default, named by no header)
-  const picked = useChosenManager();
-  const installTo = scope ?? otherManager(picked ?? undefined);
+  const installTo = scope ?? otherManager(current);
   switch (r.kind) {
     case "extension":
       return (
@@ -89,8 +94,8 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
               manager={manager}
               onBack={onBack ?? (() => onOpen(null))}
               headerBack={headerBack}
-              onPage={(ui) => go({ kind: "page", id: r.id, ui, manager })}
-              onUpgrade={(market, id) => go({ kind: "item", market, id, manager })}
+              onPage={(ui) => go({ kind: "page", id: r.id, ui })}
+              onUpgrade={(market, id) => go({ kind: "item", market, id })}
               onChannel={onChannel}
               onConnector={onConnector}
               prefill={prefill}
@@ -101,7 +106,7 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
     case "page":
       return (
         <OwnedExtension id={r.id} manager={r.manager ?? scope}>
-          {(manager) => <ExtensionPage key={`${open}@${manager ?? ""}`} id={r.id} ui={r.ui} manager={manager} onBack={headerBack ? undefined : onBack ?? (() => go({ kind: "extension", id: r.id, manager }))} onWide={onPageWide} />}
+          {(manager) => <ExtensionPage key={`${open}@${manager ?? ""}`} id={r.id} ui={r.ui} manager={manager} onBack={headerBack ? undefined : onBack ?? (() => go({ kind: "extension", id: r.id }))} onWide={onPageWide} />}
         </OwnedExtension>
       );
     case "catalog":
@@ -114,8 +119,8 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
           market={r.market}
           id={r.id}
           manager={r.manager ?? installTo}
-          onBack={headerBack ? undefined : onBack ?? (() => go(r.manager ? { kind: "extension", id: r.id, manager: r.manager } : { kind: "catalog" }))}
-          onInstalled={(id) => go({ kind: "extension", id, manager: r.manager })}
+          onBack={headerBack ? undefined : onBack ?? (() => go(r.manager ? { kind: "extension", id: r.id } : { kind: "catalog" }))}
+          onInstalled={(id) => go({ kind: "extension", id })}
         />
       );
     case "markets":
@@ -138,13 +143,13 @@ function OwnedExtension({ id: _id, manager, children }: { id: string; manager?: 
 /** A page an extension draws (placement plugin_page), under the extension's name. `onBack`: none where the page's top
  *  bar has the way back (a phone), or while that page has pushed one of its own: its Back returns to the page below. */
 function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: string; manager?: string; onBack?: () => void; onWide?: (wide: boolean) => void }) {
-  usePinnedExtension(id, manager);
+  const { client } = useExtensionBinding(id, manager === undefined ? currentAssistant : ownedAssistant(manager));
   const [d, setD] = useState<HubExtensionDetail | null>(null);
   const [n, setN] = useState(0);
   const [depth, setDepth] = useState(1);
   useEffect(() => {
-    extensionDetail(id).then(setD, () => {});
-  }, [id]);
+    extensionDetail(id, undefined, client).then(setD, () => {});
+  }, [id, client]);
   useEffect(() => () => onWide?.(false), [onWide]);
   const title = d?.ui?.find((u) => u.id === ui)?.title;
   return (
@@ -160,7 +165,7 @@ function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: st
       </div>
       {/* its extension id scopes what a graph's `key` keeps (lib/extension-owner.tsx) */}
       <ExtensionOwnerScope owner={id}>
-        <ExtensionUI key={n} extension={id} ui={ui} title={title} manager={manager} onWide={onWide} onDepth={setDepth} />
+        <ExtensionUI key={n} extension={id} ui={ui} title={title} manager={client.managerId} client={client} onWide={onWide} onDepth={setDepth} />
       </ExtensionOwnerScope>
     </>
   );
@@ -196,8 +201,9 @@ function ExtensionList(props: ExtensionListProps) {
  *  puts its state under its name (with a warning, when it has one, in place of the description), so the narrow column
  *  shows the name whole. */
 function ScopedExtensionList({ viewKey, onOpen, onMarket, onMarkets, openBeside, manager }: ExtensionListProps & { viewKey: string }) {
-  const chosen = useChosenManager();
-  const picked = manager ?? chosen;
+  const currentManager = useShownManager();
+  const picked = manager ?? currentManager;
+  const routeOwner = manager === currentManager ? undefined : manager;
   const [view, setView] = useState(() => manager ? undefined : extensionViews.read(viewKey));
   const extensions = view?.extensions;
   const markets = view?.markets;
@@ -334,7 +340,7 @@ function ScopedExtensionList({ viewKey, onOpen, onMarket, onMarkets, openBeside,
           const warning = p.error || [kept ? t("settings-extensions.unsaved") : "", needs].filter(Boolean).join(" · ");
           const compact = openBeside !== undefined;
           const note = warning || (compact ? "" : p.description);
-          const sub = routeSub({ kind: "extension", id: p.id, manager: p.manager && p.manager !== defaultManager() ? p.manager : undefined }) ?? p.id;
+          const sub = routeOwner ? `${p.id}@${routeOwner}` : p.id;
           // a route without @manager opens the current assistant's copy (OwnedExtension)
           const current = isOpenBeside(openBeside, p.id, p.manager, picked);
           const state = (
@@ -387,9 +393,6 @@ function ScopedExtensionList({ viewKey, onOpen, onMarket, onMarkets, openBeside,
 /** A number field as typed, by dotted path, until it reads as one. */
 /** Requests about extension id (its details, settings, models, pages) go to manager while the view is open: the same
  *  id may be installed under several managers (each one's built-ins), and the default's own keep going to it elsewhere. */
-function usePinnedExtension(id: string, manager: string | undefined) {
-  useLayoutEffect(() => pinManagerAt([`/extensions/${enc(id)}`, `/plugins/${enc(id)}`], manager), [id, manager]);
-}
 
 type ExtensionDetailProps = {
   id: string;
@@ -406,7 +409,7 @@ type ExtensionDetailProps = {
 };
 
 function ExtensionDetail(props: ExtensionDetailProps) {
-  const binding = useExtensionBinding(props.id, props.manager);
+  const binding = useExtensionBinding(props.id, props.manager === undefined ? currentAssistant : ownedAssistant(props.manager));
   return <ExtensionResourceDetail key={binding.client.key} {...props} binding={binding} />;
 }
 
@@ -419,9 +422,13 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
   } = useExtensionConfiguration(id, binding, prefill, back);
   const [removing, setRemoving] = useState(false);
   const [secret, setSecret] = useState<ExtensionSecret | null>(null);
+  const [setupGuideOpen, setSetupGuideOpen] = useState(false);
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
   // Switching a pack off takes its members along (#1830).
   const [packOff, setPackOff] = useState(false);
+  const [confirmStopImpliedEvents, setConfirmStopImpliedEvents] = useState(false);
+  const [stoppingImpliedEvents, setStoppingImpliedEvents] = useState(false);
+  const stoppingImpliedEventsRef = useRef(false);
   const [startSignIn] = useState(() => signInAsked(id));
   useEffect(() => void takeSignIn(id), [id]);
 
@@ -460,11 +467,30 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
       if (!isAbort(error)) toast(t("settings-extensions.change_failed", { error: errorText(error) }), "error");
     }
   };
+  const stopImpliedEvents = async () => {
+    if (offline || toggling || stoppingImpliedEvents || stoppingImpliedEventsRef.current || !editable) return;
+    stoppingImpliedEventsRef.current = true;
+    setStoppingImpliedEvents(true);
+    try {
+      await mutate("management", (client) => revokeImpliedEvents(id, client));
+      setConfirmStopImpliedEvents(false);
+      toast(t("settings-extensions.permission_implied_events_stopped"), "ok");
+    } catch (error) {
+      if (!isAbort(error)) {
+        setConfirmStopImpliedEvents(false);
+        toast(t("settings-extensions.permission_implied_events_stop_failed", { error: errorText(error) }), "error");
+      }
+    } finally {
+      stoppingImpliedEventsRef.current = false;
+      setStoppingImpliedEvents(false);
+    }
+  };
   const computers = !!detail?.contributes?.computer;
   const nodes = detail?.node_machines ? { field: detail.node_machines, states: detail.nodes ?? [] } : undefined;
   const launchers = useFormLaunchers(hasLauncherField(detail?.form?.fields), detail?.id);
 
   const p = detail;
+  const setupGuide = hasSetupGuideSteps(p?.setup_guide) ? p.setup_guide : null;
   // A pack's members by their installed names (#4122); one not installed keeps its id.
   const memberNames = useInstalledNames(!!detail?.extension_pack?.length);
 
@@ -495,10 +521,15 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           </div>
           {loading && !p && <Spinner />}
         </div>
-        {(p?.description || (p && runNote(p)) || p?.needs_setup?.length || p?.error || error) && (
+        {(p?.description || (p && runNote(p)) || p?.needs_setup?.length || p?.error || error || setupGuide) && (
           <div className="flex flex-col gap-1.5 border-t border-line px-4 py-3">
             {p?.description && <p className="text-[12.5px] leading-relaxed text-ink-2">{p.description}</p>}
             {p && runNote(p) && <p className="text-[11.5px] text-ink-3">{runNote(p)}</p>}
+            {setupGuide && (
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <SetupGuideButton onClick={() => setSetupGuideOpen(true)} />
+              </div>
+            )}
             {!!p?.needs_setup?.length && (setupTarget ? (
               // What is missing is a secret to set here: the line opens it (#8853).
               <button type="button" onClick={() => setSecret(setupTarget)} className="flex items-center gap-1 text-left text-label text-orange hover:underline" data-extension-needs-setup>
@@ -526,8 +557,10 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           onChecked={reload}
           configurationTitle={noConfiguration}
           configuration={<>
-          {p.auth && <AuthGroup id={p.id} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />}
-          {onChannel && channelOf(p) && <ChannelLink id={channelOf(p)!} manager={manager} onOpen={onChannel} />}
+          {p.auth && <AuthGroup id={p.id} client={binding.client} auth={p.auth} enabled={p.enabled ?? true} start={startSignIn} onChange={authChanged} />}
+          {onChannel && [...new Set(p.contributes?.channel?.filter(Boolean))].map((channelId) => (
+            <ChannelLink key={channelId} id={channelId} manager={manager} onOpen={onChannel} />
+          ))}
           {!editable && <Group><Row label={t(p.read_only || p.source === "hub.json" ? "settings-extensions.read_only" : "settings-extensions.externally_managed")} wrapHint /></Group>}
           {noConfiguration && <Group><Row label={t("settings-extensions.no_configuration")} /></Group>}
 
@@ -548,7 +581,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
             </Group>
           )}
 
-          {(p.enabled ?? true) && !!p.contributes?.connectors?.length && <ExtensionConnectorInbox ids={p.contributes.connectors} manager={manager} onOpen={onConnector} refreshKey={connectorRefreshKey} />}
+          {(p.enabled ?? true) && !!p.contributes?.connectors?.length && <ExtensionConnectorInbox ids={p.contributes.connectors} client={binding.client} onOpen={onConnector} refreshKey={connectorRefreshKey} />}
           <ConnectorExternalSourceSettings
             ids={[...(p.contributes?.connectors ?? []), ...(p.contributes?.channel ?? [])]}
             manager={manager}
@@ -644,10 +677,15 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
             </Group>
           )}
 
-          {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} />}
+          {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} assistantId={binding.roster || manager ? binding.client.managerId : undefined} />}
 
           {!!p.permissions?.length && (
-            <Permissions permissions={p.permissions} />
+            <Permissions
+              permissions={p.permissions}
+              onStopImpliedEvents={editable ? () => setConfirmStopImpliedEvents(true) : undefined}
+              stoppingImpliedEvents={stoppingImpliedEvents}
+              stopDisabled={toggling || stoppingImpliedEvents || offline}
+            />
           )}
 
           </>}
@@ -673,9 +711,19 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           <p className="text-ink-2">{t("settings-extensions.dependents_body", { names: formatList(dependents.map((d) => d.name), NARROW_LIST) })}</p>
         </Dialog>
       )}
+      {confirmStopImpliedEvents && p && (
+        <StopImpliedEventsDialog
+          name={p.name}
+          busy={stoppingImpliedEvents}
+          disabled={offline || toggling || !editable}
+          onClose={() => !stoppingImpliedEvents && setConfirmStopImpliedEvents(false)}
+          onConfirm={() => void stopImpliedEvents()}
+        />
+      )}
 
 
       {secret && <SecretDialog extension={id} secret={secret.list && secret.entry_title ? { ...secret, title: `${secret.entry_title} · ${secret.title}` } : secret} onClose={() => setSecret(null)} mutate={mutate} />}
+      {setupGuide && <ExtensionSetupGuideDialog open={setupGuideOpen} guide={setupGuide} onClose={() => setSetupGuideOpen(false)} />}
     </div>
   );
 }
@@ -683,22 +731,22 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
 /** "Isolation" (Android ExtensionModelParts sandbox()): whether the sandbox is in effect and why, what went through the
  *  egress proxy, and the last address it blocked said in words, with the way to the admin page where the owner allows it
  *  or switches the sandbox (#5696). Only looked at here: widening what an extension may reach is the owner's, in /admin. */
-export function SandboxGroup({ s, id, name }: { s: ExtensionSandbox; id: string; name: string }) {
+export function SandboxGroup({ s, id, name, assistantId, embedded = false }: { s: ExtensionSandbox; id: string; name: string; assistantId?: string; embedded?: boolean }) {
   const e = s.egress;
   const blocked = e?.denied ?? 0;
-  return (
-    <Group title={t("settings-extensions.sandbox_title")} footer={e ? t("settings-extensions.sandbox_footer") : undefined}>
+  const body = (
+    <>
       <div className="flex items-start gap-3 px-4 py-2.5">
         <Icon name={s.enabled ? "lock" : "unlock"} size={14} className={cx("mt-0.5 shrink-0", s.active ? "text-green" : s.enabled ? "text-orange" : "text-ink-3")} />
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] text-ink">{sandboxState(s)}</div>
-          {s.why && <div className="mt-0.5 text-[11.5px] leading-snug break-words text-ink-3">{s.why}</div>}
+          <div className="text-meta text-ink">{sandboxState(s)}</div>
+          {s.why && <div className="mt-0.5 text-submeta leading-snug break-words text-ink-3">{s.why}</div>}
         </div>
       </div>
       {e && (
         <div className="flex items-center gap-3 px-4 py-2.5" data-sandbox-egress>
-          <span className="min-w-0 flex-1 text-[13px] text-ink">{t("settings-extensions.sandbox_network")}</span>
-          <span className="shrink-0 text-[12.5px] whitespace-nowrap tabular-nums">
+          <span className="min-w-0 flex-1 text-meta text-ink">{t("settings-extensions.sandbox_network")}</span>
+          <span className="shrink-0 text-label whitespace-nowrap tabular-nums">
             <span className="text-green">{t("settings-extensions.sandbox_allowed_count", { count: e.allowed ?? 0 })}</span>
             <span className="text-ink-3"> · </span>
             <span className={blocked ? "text-red" : "text-ink-3"}>{t("settings-extensions.sandbox_blocked_count", { count: blocked })}</span>
@@ -710,39 +758,119 @@ export function SandboxGroup({ s, id, name }: { s: ExtensionSandbox; id: string;
           <div className="flex items-start gap-2.5 rounded-control bg-orange-tint px-3 py-2.5">
             <Icon name="warning" size={14} className="mt-0.5 shrink-0 text-orange" />
             <div className="min-w-0 flex-1">
-              <p className="text-[13px] leading-snug break-words text-ink">
-                {tRich("settings-extensions.sandbox_blocked_sentence", { name, host: <span className="font-mono text-[12px] select-text">{e.last_denied}</span> })}
+              <p className="text-meta leading-snug break-words text-ink">
+                {tRich("settings-extensions.sandbox_blocked_sentence", { name, host: <span className="font-mono text-label select-text">{e.last_denied}</span> })}
               </p>
-              {e.denied_at && <p className="mt-0.5 text-[11.5px] text-ink-3">{ago(e.denied_at)}</p>}
-              <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id), "_blank", "noopener")}>
+              {e.denied_at && <p className="mt-0.5 text-submeta text-ink-3">{ago(e.denied_at)}</p>}
+              <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id, assistantId), "_blank", "noopener")}>
                 {t("settings-extensions.sandbox_go_admin")}
               </Button>
             </div>
           </div>
         </div>
       )}
+    </>
+  );
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        {body}
+        {e && <SettingsHint>{t("settings-extensions.sandbox_footer")}</SettingsHint>}
+      </div>
+    );
+  }
+  return (
+    <Group title={t("settings-extensions.sandbox_title")} footer={e ? t("settings-extensions.sandbox_footer") : undefined}>
+      {body}
     </Group>
   );
 }
 
+/** Plain-language confirmation before revoking all implied event grants for an extension (#19652). */
+export function StopImpliedEventsDialog({ name, busy, disabled = false, onClose, onConfirm }: {
+  name: string;
+  busy: boolean;
+  disabled?: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Dialog
+      open
+      title={t("settings-extensions.permission_implied_events_stop_title", { name })}
+      onClose={() => !busy && onClose()}
+      footer={
+        <>
+          <Button tone="quiet" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
+          <Button tone="danger" busy={busy} disabled={busy || disabled} onClick={onConfirm}>{t("settings-extensions.permission_implied_events_stop")}</Button>
+        </>
+      }
+    >
+      <p className="text-ink-2">{t("settings-extensions.permission_implied_events_stop_body")}</p>
+    </Dialog>
+  );
+}
+
 /** What an extension may do, in user-facing terms: internal point keys and socket filenames stay behind the explanation. */
-export function Permissions({ permissions }: { permissions: ExtensionPermission[] }) {
+export function Permissions({
+  permissions,
+  embedded = false,
+  onStopImpliedEvents,
+  stoppingImpliedEvents = false,
+  stopDisabled = false,
+}: {
+  permissions: ExtensionPermission[];
+  embedded?: boolean;
+  onStopImpliedEvents?: () => void;
+  stoppingImpliedEvents?: boolean;
+  stopDisabled?: boolean;
+}) {
+  const rows = (
+    <>
+      {permissions.map((perm) => {
+        const canStop = perm.key === "implied_events" && !!onStopImpliedEvents;
+        return (
+          <div key={perm.key} className={cx("px-4 py-2.5", canStop && "flex items-start gap-3")} data-permission-key={perm.key}>
+            <div className={cx(canStop && "min-w-0 flex-1")}>
+              <div className="text-meta text-ink">{permissionTitle(perm)}</div>
+              {permissionDetail(perm) && <div className="mt-0.5 text-submeta leading-snug break-words text-ink-3">{permissionDetail(perm)}</div>}
+            </div>
+            {canStop && (
+              <Button
+                tone="quiet"
+                className="shrink-0 whitespace-nowrap"
+                disabled={stopDisabled || stoppingImpliedEvents}
+                onClick={onStopImpliedEvents}
+              >
+                {t("settings-extensions.permission_implied_events_stop")}
+              </Button>
+            )}
+          </div>
+        );
+      })}
+      {permissions.some((perm) => perm.key === "network") && <SettingsHint>{t("settings-extensions.permission_network_hint")}</SettingsHint>}
+    </>
+  );
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-extensions.permissions_title")}</div>
+        {rows}
+        <SettingsHint>{t("settings-extensions.permissions_footer")}</SettingsHint>
+      </div>
+    );
+  }
   return (
     <Group title={t("settings-extensions.permissions_title")} footer={t("settings-extensions.permissions_footer")}>
-      {permissions.map((perm) => (
-        <div key={perm.key} className="px-4 py-2.5">
-          <div className="text-[13px] text-ink">{permissionTitle(perm)}</div>
-          {permissionDetail(perm) && <div className="mt-0.5 text-[11.5px] leading-snug text-ink-3">{permissionDetail(perm)}</div>}
-        </div>
-      ))}
-      {permissions.some((perm) => perm.key === "network") && <SettingsHint>{t("settings-extensions.permission_network_hint")}</SettingsHint>}
+      {rows}
     </Group>
   );
 }
 
 /** Where the admin page shows an extension's network and isolation (its row opened at that block, #5696). */
-export function adminNetworkURL(id: string): string {
-  return `/admin/extensions?extension=${encodeURIComponent(id)}#network`;
+export function adminNetworkURL(id: string, assistantId?: string): string {
+  const path = `extensions?extension=${encodeURIComponent(id)}#network`;
+  return assistantId === undefined ? `/admin/${path}` : assistantAdminUrl(assistantId, path);
 }
 
 // ── the form ────────────────────────────────────────────
@@ -862,6 +990,25 @@ function Control({ field: f, path, draft, typed, errors, problems, onEdit, onTyp
   }
 
   if (f.enum?.length) {
+    if (f.enum.length > SEARCHABLE_SELECT_THRESHOLD) {
+      return (
+        <SearchableSelect
+          id={id}
+          title={fieldLabel(f)}
+          value={v}
+          options={f.enum.map((c) => ({
+            value: c.value,
+            label: choiceLabel(c),
+            rawValue: c.value === null || c.value === undefined ? "" : typeof c.value === "string" ? c.value : typeof c.value === "object" ? JSON.stringify(c.value) : String(c.value),
+          }))}
+          placeholder={placeholder(f)}
+          invalid={invalid}
+          equals={same}
+          onChange={(next) => onEdit(path, next)}
+          className="max-w-[320px]"
+        />
+      );
+    }
     const at = f.enum.findIndex((c) => v !== undefined && same(c.value, v));
     return (
       <select id={id} value={at < 0 ? "" : String(at)} onChange={(e) => onEdit(path, e.target.value === "" ? undefined : f.enum![Number(e.target.value)].value)} className={cx(inputClass, ring, "max-w-[320px]")}>
@@ -1289,12 +1436,13 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
  * A secret provider's page (docs/extensions/secret-providers.md): the settings that hold its references, each the
  * user's standing approval, and the Always rules of hand-offs to Agents, each removable (the next hand-off asks again).
  */
-export function SecretProviderGroups({ extension, users, rules, editable, mutate }: {
+export function SecretProviderGroups({ extension, users, rules, editable, mutate, embedded = false }: {
   extension: string;
   users?: SecretUser[];
   rules?: HandoffRule[];
   editable: boolean;
   mutate: ExtensionMutation;
+  embedded?: boolean;
 }) {
   const machines = useStore((s) => s.machines);
   const [removing, setRemoving] = useState<HandoffRule | null>(null);
@@ -1318,51 +1466,73 @@ export function SecretProviderGroups({ extension, users, rules, editable, mutate
         ? t("settings-extensions.user_launcher_machine", { name: u.launcher_name || u.launcher || "", machine: machineName(u.machine) })
         : t("settings-extensions.user_launcher", { name: u.launcher_name || u.launcher || "" })
       : `${u.extension_name || u.extension || ""} › ${u.secret_title || u.secret || ""}${u.entry_title ? ` (${u.entry_title})` : ""}`;
+  const usersRows = users?.map((u, i) => (
+    <Row key={`${u.kind}/${u.extension ?? u.launcher}/${u.secret ?? u.machine ?? ""}/${i}`} label={userLabel(u)} hint={u.entry_title ? `${u.entry_title} · ${u.reference}` : u.reference} wrapHint={!!u.entry_title} />
+  ));
+  const rulesRows = rules?.map((r) => (
+    <Row key={r.id} label={t("settings-extensions.rule_label", { launcher: r.launcher, machine: machineName(r.machine) })} hint={r.reference}>
+      {editable && (
+        <Button tone="quiet" disabled={busy} onClick={() => setRemoving(r)}>
+          {t("settings-extensions.rule_remove")}
+        </Button>
+      )}
+    </Row>
+  ));
+  const dialog = removing && (
+    <Dialog
+      open
+      title={t("settings-extensions.rule_remove_title")}
+      onClose={() => !busy && setRemoving(null)}
+      footer={
+        <>
+          <Button tone="quiet" disabled={busy} onClick={() => setRemoving(null)}>
+            {t("common.cancel")}
+          </Button>
+          <Button tone="danger" busy={busy} onClick={() => void remove(removing)}>
+            {t("settings-extensions.rule_remove")}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-ink-2">{t("settings-extensions.rule_remove_body", { launcher: removing.launcher, machine: machineName(removing.machine) })}</p>
+    </Dialog>
+  );
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        {!!users?.length && (
+          <div data-secret-users className="divide-y divide-line">
+            {usersRows}
+            <SettingsHint>{t("settings-extensions.users_footer")}</SettingsHint>
+          </div>
+        )}
+        {!!rules?.length && (
+          <div data-handoff-rules className="divide-y divide-line">
+            {rulesRows}
+            <SettingsHint>{t("settings-extensions.rules_footer")}</SettingsHint>
+          </div>
+        )}
+        {dialog}
+      </div>
+    );
+  }
   return (
     <>
       {!!users?.length && (
         <div data-secret-users>
           <Group title={t("settings-extensions.users_title")} footer={t("settings-extensions.users_footer")}>
-            {users.map((u, i) => (
-              <Row key={`${u.kind}/${u.extension ?? u.launcher}/${u.secret ?? u.machine ?? ""}/${i}`} label={userLabel(u)} hint={u.entry_title ? `${u.entry_title} · ${u.reference}` : u.reference} wrapHint={!!u.entry_title} />
-            ))}
+            {usersRows}
           </Group>
         </div>
       )}
       {!!rules?.length && (
         <div data-handoff-rules>
           <Group title={t("settings-extensions.rules_title")} footer={t("settings-extensions.rules_footer")}>
-            {rules.map((r) => (
-              <Row key={r.id} label={t("settings-extensions.rule_label", { launcher: r.launcher, machine: machineName(r.machine) })} hint={r.reference}>
-                {editable && (
-                  <Button tone="quiet" disabled={busy} onClick={() => setRemoving(r)}>
-                    {t("settings-extensions.rule_remove")}
-                  </Button>
-                )}
-              </Row>
-            ))}
+            {rulesRows}
           </Group>
         </div>
       )}
-      {removing && (
-        <Dialog
-          open
-          title={t("settings-extensions.rule_remove_title")}
-          onClose={() => !busy && setRemoving(null)}
-          footer={
-            <>
-              <Button tone="quiet" disabled={busy} onClick={() => setRemoving(null)}>
-                {t("common.cancel")}
-              </Button>
-              <Button tone="danger" busy={busy} onClick={() => void remove(removing)}>
-                {t("settings-extensions.rule_remove")}
-              </Button>
-            </>
-          }
-        >
-          <p className="text-ink-2">{t("settings-extensions.rule_remove_body", { launcher: removing.launcher, machine: machineName(removing.machine) })}</p>
-        </Dialog>
-      )}
+      {dialog}
     </>
   );
 }

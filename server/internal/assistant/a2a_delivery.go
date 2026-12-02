@@ -26,6 +26,7 @@ func a2aDeliveryMethod(method string) bool {
 }
 
 func (s *Service) a2aLoop(ctx context.Context) {
+	ctx = db.Background(ctx) // the manager's own work: the background pool (#18578)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -99,8 +100,8 @@ func (s *Service) a2aItems(ctx context.Context, ref a2aRef) ([]proto.Item, error
 }
 
 type a2aTurnView struct {
-	echo, current, closed, interrupted bool
-	reply                              string
+	echo, current, closed, interrupted, failed bool
+	reply                                      string
 }
 
 // a2aTurn binds only the exchange after the exact input. A completed older
@@ -129,6 +130,11 @@ func a2aReadTurn(items []proto.Item, current bool) a2aTurnView {
 	out := a2aTurnView{echo: true, current: current, closed: closed}
 	for _, item := range items {
 		if item.Role == "assistant" && item.Kind == proto.KindText && !item.Narration && item.Text != "" {
+			if item.IsError {
+				out.failed = true
+				continue
+			}
+			out.failed = false
 			out.reply = a2aCleanText(item.Text)
 		}
 		if closed && item.ID == end.Key && item.Kind == proto.KindNotice && item.Text == userStoppedNotice {
@@ -303,6 +309,11 @@ func (s *Service) a2aObserveAnswer(ctx context.Context, st a2aStore, t *a2aTask)
 	if err != nil || !ok || !a2aIdle(sess) {
 		return nil
 	}
+	if sp := runSpace(sess); sp != "" && s.trackPolicy(ctx, sp).ConfirmOutbound {
+		// A space whose hand-offs are confirmed answers with a2a_send and its task_id (a2aConfirm), never by this
+		// unconfirmed pick-up of its reply.
+		return nil
+	}
 	question := t.Events[idx]
 	items, err := s.a2aItems(ctx, t.source())
 	if err != nil {
@@ -349,7 +360,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 		return s.a2aExpireDelivery(ctx, st, t, i)
 	}
 	allowSubagent := t.Launch != nil && t.target() == to
-	resume := e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent)
+	resume := e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent, a2aOwnSource(t, to))
 	if !resume && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {
 		return s.a2aExpireDelivery(ctx, st, t, i)
 	}
@@ -392,10 +403,15 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	return true, s.a2aSendNode(ctx, st, t.ID, e.Seq, to, "session.a2a.send", params)
 }
 
-func a2aResumeAllowed(sess proto.Session, allowSubagent bool) bool {
+// a2aResumeAllowed: a reply or status may wake stopped session sess. ownSource: sess started the task itself, so a
+// conversation in a space may be woken for it (a2aSpaceSourceVisible).
+func a2aResumeAllowed(sess proto.Session, allowSubagent, ownSource bool) bool {
 	visible := a2aDiscoverable(sess)
 	if allowSubagent {
 		visible = a2aEndpointVisible(sess)
+	}
+	if ownSource && a2aSpaceSourceVisible(sess) {
+		visible = true
 	}
 	if sess.Status != proto.StatusOffline || !visible || sess.Capabilities == nil {
 		return false
@@ -767,7 +783,7 @@ func (s *Service) a2aObserve(ctx context.Context, st a2aStore, t *a2aTask) error
 	turn := a2aTurn(items, a2aDeliveryID(t.ID, message.Seq))
 	var state, text string
 	switch {
-	case (!turn.echo || !turn.closed && (!turn.current || turn.reply == "")) &&
+	case (!turn.echo || !turn.closed && (!turn.current || turn.reply == "" || turn.failed)) &&
 		a2aIdle(sess) && time.Since(message.Attempted) > a2aConfirmFor:
 		state, text = a2aFailed, "Persona could not find the receiving session's finished task turn."
 	case !turn.echo:
@@ -776,6 +792,8 @@ func (s *Service) a2aObserve(ctx context.Context, st a2aStore, t *a2aTask) error
 		state, text = a2aFailed, "This task reached its event limit."
 	case turn.interrupted:
 		state, text = a2aFailed, "The receiving session was interrupted."
+	case turn.failed && turn.closed && (!turn.current || a2aIdle(sess)):
+		state, text = a2aFailed, "The receiving session reported an execution failure."
 	case turn.closed && !turn.current && turn.reply != "":
 		state, text = a2aFinalReply(t.ID, turn.reply)
 	case !turn.current:

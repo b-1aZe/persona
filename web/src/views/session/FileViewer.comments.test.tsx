@@ -7,10 +7,12 @@ import { parseCommentBlock } from "../../lib/comments";
 import { sendDraft, splitQuotes, setQuotes } from "../../lib/drafts";
 import { closePanel, getPanel } from "../../lib/panel";
 import { preloadCommentBar } from "../chat/CommentBarOverlay";
+import { preloadCommentsPopover } from "../chat/CommentCard";
 import { Composer, type Outgoing } from "../chat/Composer";
 import { QuoteStack } from "../chat/Quote";
 import { SidePanel } from "../SidePanel";
 import { FileViewerPanel } from "./FileViewer";
+import { DiffLines } from "./files/DiffLines";
 
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({
@@ -61,7 +63,7 @@ const frame = () => host.querySelector<HTMLIFrameElement>("iframe");
 const rect = { left: 50, top: 80, right: 150, bottom: 100, width: 100, height: 20 } as DOMRect;
 
 beforeAll(async () => {
-  await preloadCommentBar();
+  await Promise.all([preloadCommentBar(), preloadCommentsPopover()]);
 });
 
 beforeEach(() => {
@@ -223,6 +225,39 @@ describe("selection comments from the Agent's file panel", () => {
     expect(document.activeElement).toBe(input);
   });
 
+  it.each(["file", "diff"] as const)("copies the selected text without gutters in a %s and keeps the comment path", async (kind) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      if (kind === "file") await pick("source");
+      else {
+        const diff = "@@ -2,2 +2,2 @@\n-  const first = 42;\n+  const second = 7;\n";
+        await act(async () => root.render(
+          <><Composer draftKey={KEY} placeholder="" onSend={sent} /><DiffLines diff={diff} comment={{ mid: MID, sid: SID, cwd: CWD, path: "example.ts", diff: { kind: "unstaged" } }} /></>,
+        ));
+        const start = textAt(sourceText(2), 2);
+        const end = textAt(sourceText(3), 14);
+        select(start.node, start.offset, end.node, end.offset);
+        await waitForBar();
+      }
+      const labels = [...bar()!.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"));
+      expect(labels).toContain(t("chat-comments.copy_selection"));
+      expect(labels).not.toContain(t("chat-comments.translate_selection"));
+      await act(async () => bar()!.querySelector<HTMLButtonElement>(`[aria-label="${t("chat-comments.copy_selection")}"]`)!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith("const first = 42;\n  const second");
+      await writeNote("Clarify this passage.");
+      const text = await send();
+      if (kind === "file") expect(text).toBe(expected("source", 1, "Clarify this passage."));
+      else expect(parseCommentBlock(splitQuotes(text)!.quotes[0])?.comment).toMatchObject({
+        body: "Clarify this passage.", spot: { file: "example.ts", from: 2, to: 2, diff: { kind: "unstaged" } },
+      });
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("numbers comments across files in one message and restores their locations on readback", async () => {
     const kinds = ["markdown", "source", "html"] as const;
     for (const [i, kind] of kinds.entries()) {
@@ -336,5 +371,68 @@ describe("selection comments from the Agent's file panel", () => {
     expect(splitQuotes(await send())!.quotes.map(parseCommentBlock)).toMatchObject([
       { text: "  const first = 42;", comment: { file: { location: "/work/example.ts:2" } } },
     ]);
+  });
+
+  it("clamps FileSelection bars inside a SidePanel file pane and pane-docks active edits on scroll-away", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      left: 760, top: 48, right: 1280, bottom: 760, width: 520, height: 712,
+    } as DOMRect);
+
+    let currentRect = { left: 770, top: 120, right: 870, bottom: 140, width: 100, height: 20 } as DOMRect;
+    const origGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = () => [currentRect] as unknown as DOMRectList;
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoView = vi.fn(() => {
+      currentRect = { left: 770, top: 180, right: 870, bottom: 200, width: 100, height: 20 } as DOMRect;
+    });
+    Element.prototype.scrollIntoView = scrollIntoView;
+
+    try {
+      await show("markdown");
+      const heading = host.querySelector("[data-testid=file-markdown] h1")!.firstChild!;
+      const range = document.createRange();
+      range.setStart(heading, 0);
+      range.setEnd(heading, (heading as Text).length);
+      act(() => {
+        document.getSelection()!.removeAllRanges();
+        document.getSelection()!.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      await waitForBar();
+
+      // Floating bar stays strictly inside SidePanel [768, 1272]
+      expect(bar()).not.toBeNull();
+      expect(bar()!.dataset.docked).toBeUndefined();
+      expect(parseInt(bar()!.style.left, 10)).toBeGreaterThanOrEqual(768);
+      expect(parseInt(bar()!.style.left, 10)).toBeLessThanOrEqual(1272);
+
+      // Focus the bar, then scroll selection out of view -> pane-docks inside SidePanel [760, 1280] above 760
+      const input = bar()!.querySelector<HTMLTextAreaElement>("textarea")!;
+      act(() => input.focus());
+      currentRect = { left: 770, top: -60, right: 870, bottom: -40, width: 100, height: 20 } as DOMRect;
+      act(() => {
+        host.querySelector("[data-testid=file-markdown]")!.dispatchEvent(new Event("scroll", { bubbles: false }));
+      });
+      await act(async () => { await new Promise((done) => setTimeout(done, 10)); });
+
+      expect(bar()!.dataset.docked).toBe("true");
+      expect(bar()!.dataset.dockMode).toBe("pane");
+      expect(parseInt(bar()!.style.left, 10)).toBeGreaterThanOrEqual(760);
+      expect(parseInt(bar()!.style.left, 10) + parseInt(bar()!.style.width, 10)).toBeLessThanOrEqual(1280);
+      expect(bar()!.style.bottom).toBe("48px"); // 800 - 760 + 8
+
+      // Clicking jump-to-source scrolls the heading back into view and re-anchors floating mode
+      const jumpBtn = bar()!.querySelector<HTMLButtonElement>("[data-comment-jump]")!;
+      expect(jumpBtn).not.toBeNull();
+      act(() => jumpBtn.click());
+      await act(async () => { await new Promise((done) => setTimeout(done, 10)); });
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(bar()!.dataset.docked).toBeUndefined();
+    } finally {
+      Range.prototype.getClientRects = origGetClientRects;
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
   });
 });

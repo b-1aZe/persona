@@ -26,6 +26,11 @@ const (
 	// (docs/protocol/protocol.md "Session hierarchy", #7944). The hub lists the sessions_side_fold feature only while
 	// every manager that carries Agents names it; until then clients keep drawing side sessions as rows.
 	CapabilitySessionsSideFold = "sessions_side_fold"
+	// CapabilitySessionsSpaceOrder: the manager orders the Agents list's spaces on its computers (FleetSessions.Spaces,
+	// docs/protocol/agent-states.md "Space order"), which the hub answers a page's with_space_order=1 with. The hub
+	// lists the sessions_space_order feature only while every manager that carries Agents names it; until then clients
+	// keep ordering spaces themselves.
+	CapabilitySessionsSpaceOrder = "sessions_space_order"
 	// CapabilityAgentSessionArchiveClose: the manager's archive also takes ?close=1, "Archive and close", which closes
 	// the agent on its computer (session.retire) once archived (docs/protocol/protocol.md "Agent session archives").
 	CapabilityAgentSessionArchiveClose = "agent_session_archive_close"
@@ -113,6 +118,9 @@ const (
 	// rows). The hub lists the todo_view feature only while every manager whose to-dos it merges names it; until then
 	// clients keep their own rules, and draw a row without `view` as before.
 	CapabilityTodoView = "todo_view"
+	// CapabilityTaskContracts names support for the Core Task wire contract. The manager reports its current
+	// experiment setting separately in Snapshot.TasksKernel.
+	CapabilityTaskContracts = "tasks_contracts_v1"
 	// CapabilityTodoRevision: the manager answers GET /api/v1/todos/revision with a cheap validator for the full list's
 	// to-do writes and stable view classes (#13804). The hub lists todo_revision only while every manager whose to-dos it
 	// merges names it; older and mixed fleets keep reading the complete list after a push.
@@ -229,6 +237,10 @@ const (
 	// sent. The hub keeps an owner's message with an id (MethodKeepUndelivered); the manager sends it again once the
 	// conversation is idle, resolving the role again, so it starts on the new role and the old one never gets it.
 	CodeConversationBusy = "busy"
+	// CodeConversationCompacting: an assistant conversation is compacting its context and cannot take a new message
+	// until compaction ends. Nothing was sent. The hub keeps an owner's message with an id (MethodKeepUndelivered);
+	// the manager sends it again once compaction settles (whether it succeeded or failed).
+	CodeConversationCompacting = "compacting"
 	// CodeTaskDirectoryMissing distinguishes a missing directory from permission and validation failures.
 	CodeTaskDirectoryMissing = "task_directory_missing"
 	// CodeSupervisionRuntime means the runtime cannot receive separate supervision instructions. Nothing was sent.
@@ -281,9 +293,10 @@ type HTTPResponse struct {
 }
 
 const (
-	StarredImportPath        = "/api/v1/assistant/starred/import"
-	StarredImportPreviewPath = StarredImportPath + "/preview"
-	StarredImportBodyMax     = 8 << 20
+	StarredImportPath            = "/api/v1/assistant/starred/import"
+	StarredImportPreviewPath     = StarredImportPath + "/preview"
+	StarredImportBodyMax         = 8 << 20
+	RouteBackendWorkspacePrepare = "POST /api/v1/todos/{id}/backend-workspace/prepare"
 )
 
 // Routes are the routes the assistant answers (net/http patterns): the hub relays the apps' requests on them as
@@ -398,7 +411,7 @@ var Routes = []string{
 	"GET /api/v1/todos/{id}/repositories",
 	"GET /api/v1/todos/{id}/backend-workspace",
 	"GET /api/v1/todos/{id}/backend-workspace/operations/{operation_id}",
-	"POST /api/v1/todos/{id}/backend-workspace/prepare",
+	"POST /api/v1/todos/{id}/backend-workspace/prepare", // RouteBackendWorkspacePrepare; the central list takes no new name
 	"POST /api/v1/todos/{id}/backend-workspace/start",
 	"POST /api/v1/todos/{id}/backend-workspace/cancel",
 	"POST /api/v1/todos/{id}/backend-workspace/cleanup",
@@ -540,8 +553,9 @@ var Routes = []string{
 // manager's extensions layer hands them to the assistant (extmgr.Options.AssistantSocket). The assistant serves exactly
 // these on its socket handler (assistant.Service.ServeSocket).
 const (
-	A2ARPC  = "POST /api/v1/a2a/{mid}/{sid}/rpc"
-	A2ACard = "GET /api/v1/a2a/{mid}/{sid}/.well-known/agent-card.json"
+	DictationSocket = "GET /api/v1/assistant/dictation"
+	A2ARPC          = "POST /api/v1/a2a/{mid}/{sid}/rpc"
+	A2ACard         = "GET /api/v1/a2a/{mid}/{sid}/.well-known/agent-card.json"
 )
 
-var SocketRoutes = []string{"GET /api/v1/recordings/{id}/audio", A2ARPC, A2ACard}
+var SocketRoutes = []string{"GET /api/v1/recordings/{id}/audio", DictationSocket, A2ARPC, A2ACard}

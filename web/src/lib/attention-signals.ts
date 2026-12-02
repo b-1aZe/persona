@@ -2,7 +2,7 @@
 // title, favicon badge, desktop Dock badge, synchronous user-gesture audio unlock, and early `ws_notify` / baseline
 // continuity immediately, while loading the heavy background notification, desktop presence, Web Push, and Service
 // Worker reply runtime asynchronously (lib/attention-signals-runtime.ts). `<AttentionSignals>` is what App renders.
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { attentionSoundEnabled, badgeText, cardArrivalKey, onAttentionSoundChange, tabTitle } from "./attention";
 import { homeKey } from "./folded-rows";
 import { activityOf, stateOf } from "./format";
@@ -286,6 +286,29 @@ function recordColdSnapshot(buf: ColdBuffer | null, snap: AttentionSnapshot, now
 
 // ── the hook ─────────────────────────────────────────────
 
+/** Remove the signed-in page's native badge before it leaves. */
+export function clearDesktopBadge(): void {
+  try {
+    window.personaDesktop?.setBadge?.(0);
+  } catch {
+    // A closing desktop bridge must not interrupt sign-out.
+  }
+}
+
+/** What leads the tab title while something is live, set by the module that keeps it going (a voice call, #20700). */
+let titleLead = "";
+const leadListeners = new Set<() => void>();
+const readLead = () => titleLead;
+function subscribeLead(l: () => void) {
+  leadListeners.add(l);
+  return () => void leadListeners.delete(l);
+}
+export function setTitleLead(text: string): void {
+  if (text === titleLead) return;
+  titleLead = text;
+  leadListeners.forEach((l) => l());
+}
+
 /**
  * The tab title (`label` is the page's label, as App works it out), the favicon badge, the sounds and the system
  * notifications. `pane` is the agent conversation on the page, if any: it is not announced while the window is focused.
@@ -294,13 +317,16 @@ function recordColdSnapshot(buf: ColdBuffer | null, snap: AttentionSnapshot, now
  */
 export function useAttentionSignals(label: string, pane: { mid: string; sid: string } | undefined): void {
   const needs = useCounts().badge;
+  const lead = useSyncExternalStore(subscribeLead, readLead, readLead);
   useEffect(() => {
-    document.title = tabTitle(label, needs);
-  }, [label, needs]);
+    document.title = tabTitle(label, needs, lead);
+  }, [label, needs, lead]);
   useEffect(() => {
     setFaviconBadge(needs);
     window.personaDesktop?.setBadge(needs);
   }, [needs]);
+  // A revoked credential unmounts the signed-in shell without navigating.
+  useEffect(() => clearDesktopBadge, []);
 
   // Arm gesture-driven AudioContext unlock synchronously so a first-paint click or key is never missed.
   useEffect(armAudio, []);

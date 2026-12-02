@@ -633,6 +633,7 @@ func (l *daemonLink) a2aTool(ctx context.Context, method string, params json.Raw
 	if !ok {
 		return nil, errUnsupportedForDaemons("tools without an owned session")
 	}
+	p.Name = compat.MCPToolIdentity(p.Name)
 	if method == "mcp.call" && !assistantwire.IsA2ATool(p.Name) {
 		return nil, errUnsupportedForDaemons("non-A2A tools")
 	}
@@ -741,7 +742,7 @@ func (l *daemonLink) fromDaemonEvent(event string, params json.RawMessage) {
 			}
 		}
 		_ = l.rp.Notify("runtime.sessions", map[string]any{"sessions": out})
-	case "session.items", "session.delta", "usage.report":
+	case "session.items", "session.delta", "session.live", "usage.report":
 		var p map[string]json.RawMessage
 		if json.Unmarshal(params, &p) != nil || p == nil {
 			return

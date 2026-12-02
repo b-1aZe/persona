@@ -1,10 +1,11 @@
 {
-  "voice_chat": "语音对话",
-  "voice_chat_hint": "与 {name} 语音对话：直接开口，系统会将你说的内容发送给它",
+  "call": "呼叫",
+  "call_hint": "呼叫这段对话",
   "voice_unavailable_hint": "语音对话当前不可用，点击查看原因",
   "open_settings": "打开设置",
   "open_https": "通过 HTTPS 地址打开",
   "close": "关闭",
+  "cancel": "取消",
   "unavailable_setup_title": "尚未配置实时语音服务",
   "unavailable_setup": "请先填写实时语音服务的地址和 Key，配置完成后即可使用。",
   "unavailable_outdated_title": "hub 语音扩展版本过旧",
@@ -64,6 +65,12 @@
   "unmute": "取消静音",
   "end": "结束语音",
   "end_hint": "结束语音对话，已交办的任务仍会继续完成",
+  "replace_question": "结束与 {other} 的通话，改为呼叫「{name}」？",
+  "replace_confirm": "结束并呼叫",
+  "live_on_call": "通话中 {time}",
+  "live_back": "回到对话",
+  "on_call": "通话中",
+  "pip": "小窗",
   "interrupt": "打断语音",
   "more": "更多",
   "type_line": "输入文字",
@@ -99,5 +106,7 @@
   "end_target": "此对话不支持语音功能",
   "end_target_forbidden": "此浏览器无权在该对话中使用语音功能",
   "end_machine_offline": "这台电脑已离线",
-  "end_failed": "语音服务出现异常"
+  "end_failed": "语音服务出现异常",
+  "speaker_interrupt_hint": "扬声器模式下，轻点按钮即可打断。",
+  "text_not_sent": "语音连接中断，消息没有发出去。"
 }

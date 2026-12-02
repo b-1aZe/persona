@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { On, SessionCompactResult } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import {
   applyStepOverride,
@@ -29,6 +29,7 @@ const SESSION = '11111111-2222-3333-4444-555555555555'
 
 type Answer = { status: number; body: unknown } | { fail: true }
 type PermResponder = (body: Record<string, unknown>, call: number) => Answer | Promise<Answer>
+type CompactResponder = (body: Record<string, unknown>, call: number) => SessionCompactResult | Promise<SessionCompactResult>
 type StepToolUse = { tool_use_id: string; tool: string; input: Record<string, unknown> }
 
 // The engine beneath the plugin: a session, its manifest, and a node that answers polls in the order given (then
@@ -41,12 +42,15 @@ function world(
     onPermission?: PermResponder
     corePermission?: (e: Record<string, unknown>) => unknown | Promise<unknown>
     stepToolUses?: StepToolUse[]
+    onCompact?: CompactResponder
+    compactionUnavailable?: boolean
   } = {},
 ) {
   const requests: { url: string; socketPath?: string; body: Record<string, unknown> }[] = []
   const submitted: { text: string; origin: unknown }[] = []
   const aborted: string[] = []
   const steps: { model: string; effort?: string | number; agentId?: string }[] = []
+  const compactions: { trigger: string; agentId?: string }[] = []
   let holdSubmit = false
   let settleSubmit: ((outcome: 'reject' | 'drop') => void) | undefined
   let abortError: string | undefined
@@ -59,10 +63,15 @@ function world(
   on('session.id', () => ({ value: sessionId }))
   on('session.model', () => ({ value: sessionModel }))
   on('session.version', () => ({ value: { version: '2.1.330', base: '2.1.330' } }))
-  on('fs.read', () => ({ value: '{"name":"persona","version":"0.3.2"}' }))
+  on('fs.read', () => ({ value: '{"name":"persona","version":"0.3.3"}' }))
   on('ui.log', () => ({ value: undefined }))
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
+  on('session.compact', async (_$, e) => {
+    compactions.push({ trigger: e.trigger, ...(e.agentId !== undefined ? { agentId: e.agentId } : {}) })
+    if (opts.onCompact !== undefined) return opts.onCompact(e as unknown as Record<string, unknown>, compactions.length)
+    return { messages: e.messages }
+  })
   on('turn.abort', (_$, e) => {
     if (abortError !== undefined) throw new Error(abortError)
     aborted.push(e.turnId)
@@ -106,6 +115,10 @@ function world(
     if (e.url.endsWith('/ack') || e.url.endsWith('/permission-done')) {
       return { value: { status: 200, ok: true, headers: {}, text: '{"ok":true}' } }
     }
+    if (e.url.endsWith('/compact')) {
+      if (opts.compactionUnavailable === true) throw new Error('connection refused')
+      return { value: { status: 200, ok: true, headers: {}, text: '{"ok":true}' } }
+    }
     if (e.url.endsWith('/permission')) {
       const next = opts.onPermission !== undefined ? await opts.onPermission(parsed, ++permCalls) : { fail: true as const }
       if ('fail' in next) throw new Error('connection refused')
@@ -120,6 +133,7 @@ function world(
     submitted,
     aborted,
     steps,
+    compactions,
     clock,
     setHoldSubmit(v: boolean) {
       holdSubmit = v
@@ -142,6 +156,10 @@ function world(
 }
 
 const start = { cwd: '/work', surface: 'desktop', isInteractive: true } as const
+const compactInput = {
+  trigger: 'plugin',
+  messages: [{ role: 'user', text: 'keep this', toolUses: [] }],
+} as const
 
 function permEvent(overrides: Record<string, unknown> = {}) {
   return {
@@ -162,6 +180,92 @@ describe('persona plugin', () => {
     expect(typeof register).toBe('function')
   })
 
+  test('reports a main-loop compaction before and after the engine compacts', async ($, on) => {
+    const w = world(on, [])
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    const result = await compact(compactInput)
+    await w.clock.settle()
+
+    expect(w.compactions).toEqual([{ trigger: 'plugin' }])
+    expect(result).toEqual({ messages: compactInput.messages })
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.body)).toEqual([
+      { session_id: SESSION, phase: 'start', trigger: 'plugin' },
+      { session_id: SESSION, phase: 'end', trigger: 'plugin' },
+    ])
+  })
+
+  test('always reports the end when compaction rejects', async ($, on) => {
+    const w = world(on, [], undefined, {
+      onCompact: () => {
+        throw new Error('compaction failed')
+      },
+    })
+    let failed = false
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    try {
+      await compact(compactInput)
+    } catch {
+      failed = true
+    }
+    await w.clock.settle()
+
+    expect(failed).toBe(true)
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.body)).toEqual([
+      { session_id: SESSION, phase: 'start', trigger: 'plugin' },
+      { session_id: SESSION, phase: 'end', trigger: 'plugin' },
+    ])
+  })
+
+  test('reports the end on turn.complete while compaction is still running', async ($, on) => {
+    let release!: () => void
+    const held = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const w = world(on, [], undefined, {
+      onCompact: async () => {
+        await held
+        return { messages: compactInput.messages }
+      },
+    })
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    const running = compact(compactInput)
+    await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.body)).toEqual([
+      { session_id: SESSION, phase: 'start', trigger: 'plugin' },
+    ])
+
+    await $.turn.complete({ turnId: 'turn-compacting', answer: 'done' } as never)
+    await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.body)).toEqual([
+      { session_id: SESSION, phase: 'start', trigger: 'plugin' },
+      { session_id: SESSION, phase: 'end', trigger: 'plugin' },
+    ])
+
+    release()
+    await running
+    await w.clock.settle()
+  })
+
+  test('keeps compaction unchanged and quiet without a node', async ($, on) => {
+    const w = world(on, [], undefined, { compactionUnavailable: true })
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    await compact(compactInput)
+    await w.clock.settle()
+
+    expect(w.compactions).toEqual([{ trigger: 'plugin' }])
+    expect(w.requests.filter(r => r.url.endsWith('/compact'))).toHaveLength(2)
+  })
+
+  test('does not report a subagent compaction', async ($, on) => {
+    const w = world(on, [])
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    await compact({ ...compactInput, agentId: 'sub-1' })
+    await w.clock.settle()
+
+    expect(w.compactions).toEqual([{ trigger: 'plugin', agentId: 'sub-1' }])
+    expect(w.requests.filter(r => r.url.endsWith('/compact'))).toEqual([])
+  })
+
   test('submits the node’s message as the person’s words and says so', async ($, on) => {
     const w = world(on, [{ status: 200, body: { messages: [{ id: 'm1', text: 'go ahead and merge', deadline_ms: 9_000 }] } }])
     await $.session.start(start)
@@ -173,7 +277,7 @@ describe('persona plugin', () => {
     expect(poll?.socketPath).toBe('/home/me/.persona/node.sock')
     expect(poll?.body).toEqual({
       session_id: SESSION,
-      plugin_version: '0.3.2',
+      plugin_version: '0.3.3',
       observed_effort: { at_ms: 1000, reset: true },
       engine_version: '2.1.330',
       capabilities: ['busy_input', 'interrupt', 'settings', 'permissions'],
@@ -386,16 +490,18 @@ describe('persona plugin', () => {
     expect(w.requests.filter(r => r.url.endsWith('/permission'))).toEqual([])
   })
 
-  test('reports classic hooks passed over after a main-loop turn uses tools without classic.PreToolUse', async ($, on) => {
+  test('suspends bridging after two missed turns and restores it on the next classic.PreToolUse', async ($, on) => {
     const w = world(
       on,
       [
         { status: 200, body: { messages: [], permissions: true, retry_ms: 60_000 } },
         { status: 200, body: { messages: [], permissions: false, retry_ms: 60_000 } },
+        { status: 200, body: { messages: [], permissions: true, retry_ms: 60_000 } },
       ],
       { HOME: '/home/me' },
       {
         stepToolUses: [{ tool_use_id: 'toolu_skipped', tool: 'Bash', input: { command: 'echo skipped' } }],
+        onPermission: () => ({ status: 200, body: { action: 'decide', decision: { behavior: 'allow' } } }),
       },
     )
     await $.session.start(start)
@@ -410,6 +516,13 @@ describe('persona plugin', () => {
       // drain the step
     }
     await w.clock.advance(2_000)
+    await $.turn.complete({ turnId: 'turn-passed-over', answer: 'done' } as never)
+    await w.clock.settle()
+    expect(w.requests.length).toBe(1)
+
+    await $.turn.start({ text: 'run another tool', turnId: 'second' } as never)
+    await $.turn.step({ turnId: 'second', index: 0, model: 'claude-sonnet-5-5', messageCount: 1 }).next()
+    await $.turn.complete({ turnId: 'second', answer: 'done' } as never)
     await w.clock.settle()
 
     expect(await $.classic.PermissionRequest(permEvent({ tool_use_id: 'toolu_skipped' }) as never)).toEqual({})
@@ -418,7 +531,11 @@ describe('persona plugin', () => {
     const polls = w.requests.filter(r => r.url.endsWith('/poll'))
     expect(polls.length).toBe(2)
     expect(polls[1]?.body).toMatchObject({ classic_passed_over: true })
-    await $.turn.complete({ turnId: 'turn-passed-over', answer: 'done' } as never)
+    await $.tool.call({ tool: 'Bash', tool_use_id: 'toolu_restored', agent_id: 'sub-1' } as never)
+    expect(w.requests[2]?.body.classic_passed_over).toBeUndefined()
+    expect(await $.classic.PermissionRequest(permEvent({ tool_use_id: 'toolu_restored' }) as never)).toEqual({
+      decision: { behavior: 'allow' },
+    })
   })
 
   test('keeps classic permission bridging when classic.PreToolUse reaches the plugin', async ($, on) => {
@@ -576,7 +693,9 @@ describe('persona plugin', () => {
     await w.clock.settle()
     expect(w.requests.filter(r => r.url.endsWith('/permission')).length).toBe(0)
 
-    await w.clock.advance(500)
+    await w.clock.advance(999)
+    expect(w.requests.filter(r => r.url.endsWith('/permission')).length).toBe(0)
+    await w.clock.advance(1)
     await w.clock.settle()
     expect(w.requests.filter(r => r.url.endsWith('/permission')).length).toBe(1)
 
@@ -704,7 +823,6 @@ describe('persona plugin', () => {
       on,
       [
         { status: 200, body: { messages: [], permissions: true, retry_ms: 1_000 } },
-        // Second /poll fails -> clears permissionAuth while the card is active.
         { fail: true },
       ],
       { HOME: '/home/me' },
@@ -733,13 +851,13 @@ describe('persona plugin', () => {
     expect(calls).toBe(13)
   })
 
-  test('still delivers /permission-done using the request socket even after /poll fails and clears permissionAuth', async ($, on) => {
+  test('still delivers /permission-done using the request socket after /poll revokes authorization', async ($, on) => {
     let releasePerm!: (ans: Answer) => void
     const w = world(
       on,
       [
         { status: 200, body: { messages: [], permissions: true, retry_ms: 100 } },
-        { fail: true }, // clears permissionAuth after 100 ms
+        { status: 200, body: { permissions: false, retry_ms: 60_000 } },
       ],
       { HOME: '/home/me' },
       {
@@ -756,7 +874,6 @@ describe('persona plugin', () => {
     const permP = $.classic.PermissionRequest(permEvent({ tool_input: { command: 'echo hi' } }) as never)
     await w.clock.settle()
 
-    // Let the second /poll fail and clear permissionAuth.
     await w.clock.advance(100)
     await w.clock.settle()
 
@@ -922,17 +1039,20 @@ describe('persona plugin', () => {
     expect(dones[0]?.body.reason).toBe('permission_denied')
   })
 
-  test('falls back to passthrough after repeated transient fetch failures on /permission', async ($, on) => {
+  test('retries a new permission request during a poll outage and expires the cached authorization after two minutes', async ($, on) => {
     const w = world(
       on,
-      [{ status: 200, body: { messages: [], permissions: true, retry_ms: 60_000 } }],
+      [{ status: 200, body: { permissions: true, retry_ms: 1 } }, { fail: true }],
       { HOME: '/home/me' },
       {
-        onPermission: () => ({ fail: true }),
+        onPermission: (_body, call) => call <= 3
+          ? { fail: true }
+          : { status: 200, body: { action: 'decide', decision: { behavior: 'allow' } } },
       },
     )
     await $.session.start(start)
     await w.clock.settle()
+    await w.clock.advance(1)
 
     const permP = $.classic.PermissionRequest(permEvent() as never)
     await w.clock.settle()
@@ -940,9 +1060,15 @@ describe('persona plugin', () => {
     await w.clock.settle()
     await w.clock.advance(1_000)
     await w.clock.settle()
+    await w.clock.advance(1_000)
 
-    expect(await permP).toEqual({})
-    expect(w.requests.filter(r => r.url.endsWith('/permission')).length).toBe(3)
+    expect(await permP).toEqual({ decision: { behavior: 'allow' } })
+    const calls = () => w.requests.filter(r => r.url.endsWith('/permission'))
+    expect(calls().length).toBe(4)
+    expect(new Set(calls().map(r => r.body.req_id)).size).toBe(1)
+    await w.clock.advance(116_999)
+    expect(await $.classic.PermissionRequest(permEvent() as never)).toEqual({})
+    expect(calls().length).toBe(4)
   })
 })
 
@@ -1031,16 +1157,24 @@ describe('protocol helpers', () => {
   })
 
   test('classic hook observation', () => {
+    const hookless = { toolUses: ['View', 'GlobTool', 'GrepTool', 'ToolSearch'].map(tool => ({ tool })) }
     let observed = createClassicHookObservation()
     observed = noteTurnStepToolUses(observed, undefined, { toolUses: [1, 2] })
     expect(observed.toolUses).toBe(2)
     observed = finishClassicTurn(observed)
+    expect(observed.passedOver).toBe(false)
+    observed = finishClassicTurn(noteTurnStepToolUses(observed, undefined, hookless))
+    expect(observed.consecutivePassedOver).toBe(0)
+    observed = finishClassicTurn(noteTurnStepToolUses(observed, undefined, { toolUses: [1] }))
+    expect(observed.passedOver).toBe(false)
+    observed = finishClassicTurn(noteTurnStepToolUses(observed, undefined, { toolUses: [1] }))
     expect(observed.passedOver).toBe(true)
     expect(observed.toolUses).toBe(0)
 
-    let present = createClassicHookObservation()
+    let present = observed
     present = noteTurnStepToolUses(present, undefined, { toolUses: [1] })
     present = noteClassicPreToolUse(present, { tool_use_id: 't1' })
+    expect(present).toMatchObject({ passedOver: false, consecutivePassedOver: 0 })
     present = finishClassicTurn(present)
     expect(present.passedOver).toBe(false)
 
