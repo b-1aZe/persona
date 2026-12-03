@@ -307,7 +307,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
       {(!foldFailed || hasNonFoldContent(g.children) || (g.live && !g.children.some((c) => c.kind === "group" && c.live))) && (
         <div className={liveAnswerTarget ? cx("mt-1 flex min-w-0 flex-col gap-2 pb-[2px]", WORK_RAIL) : "contents"} data-work-detail={liveAnswerTarget ? true : undefined}>
           <Collapse open={open} lazy>
-            <div className={cx("flex min-w-0 flex-col gap-2 py-[2px] pl-3", !liveAnswerTarget && "mt-1", !p.nested && !liveAnswerTarget && WORK_RAIL)} data-work-detail={!liveAnswerTarget || undefined}>
+            <div className={cx("flex min-w-0 flex-col gap-2 pl-3", liveAnswerTarget ? "pt-1 pb-[2px]" : "mt-1 py-[2px]", !p.nested && !liveAnswerTarget && WORK_RAIL)} data-work-detail={!liveAnswerTarget || undefined}>
               <WorkNodes nodes={g.children} p={inside} live={rowsLive} limit={drawn} />
               {/* once, in the innermost live group: a live timeline's last run is live too */}
               {g.live && !g.children.some((c) => c.kind === "group" && c.live) && <LiveThinking mid={p.mid} sid={p.sid} />}
