@@ -34,6 +34,7 @@ export interface Machine {
   herdr_version?: string;
   node_version?: string;
   session_image_preview?: boolean;
+  session_clear?: boolean;
   node_mismatch?: boolean;
   deploying?: boolean;
   can_deploy?: boolean;
