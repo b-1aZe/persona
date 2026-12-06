@@ -3,12 +3,17 @@ package taskworkspace
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-func ownerWordsTriageSetting() modapi.Setting {
+// errOwnerWordsTriageValue is the Check error, which the model reads: English. The approval card's line (Describe) is
+// in the owner's language, through the host's catalog (Prompts().Translate; the module reaches Persona only through
+// modapi, TestModulesUseOnlyTheSPI).
+var errOwnerWordsTriageValue = errors.New("Use true or false, or null to restore the default (off).")
+
+func ownerWordsTriageSetting(prompts modapi.PromptPort) modapi.Setting {
 	check := func(proposed json.RawMessage) (json.RawMessage, error) {
 		value := bytes.Trim(proposed, " \t\r\n")
 		switch string(value) {
@@ -17,7 +22,7 @@ func ownerWordsTriageSetting() modapi.Setting {
 		case "null":
 			return nil, nil
 		default:
-			return nil, i18n.ErrEnglish("assistant-settings_tool.owner_words_triage_invalid")
+			return nil, errOwnerWordsTriageValue
 		}
 	}
 	return modapi.Setting{
@@ -30,11 +35,11 @@ func ownerWordsTriageSetting() modapi.Setting {
 			return value
 		},
 		Check: check,
-		Describe: func(value json.RawMessage) string {
+		Describe: func(value json.RawMessage, lang string) string {
 			if string(value) == "true" {
-				return i18n.T(i18n.En, "assistant-settings_tool.owner_words_triage_on")
+				return prompts.Translate(lang, "assistant-settings_tool.owner_words_triage_on", nil)
 			}
-			return i18n.T(i18n.En, "assistant-settings_tool.owner_words_triage_off")
+			return prompts.Translate(lang, "assistant-settings_tool.owner_words_triage_off", nil)
 		},
 	}
 }

@@ -6,9 +6,12 @@ import { loadRoutedItem, useInbox } from "../../lib/inbox";
 import { MANAGER_HEADER, sameManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { statusWord, type WaitReason } from "../../lib/todo-wait-reason";
-import { clock, uuid } from "../../lib/format";
+import { uuid } from "../../lib/format";
 import { Button, cx, IconButton, Menu, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { When } from "../../ui/When";
+import type { MenuItem } from "../../ui/menu-model";
+import { cardOffer } from "../../lib/card-actions";
 import { t } from "../../i18n";
 import type { ComponentType } from "react";
 import type { Todo, TodoStatus } from "../../lib/todos";
@@ -133,6 +136,11 @@ export default function MessageDraft({ item, tasks }: { item: FeedItem; tasks: D
     }
   };
   const status = now?.status;
+  const offered = item.body?.card;
+  const aside: MenuItem[] = [
+    ...(cardOffer(offered, "later", true).offered ? [{ key: "later", label: t("assistant-task-actions.later"), detail: t("assistant-task-actions.later_detail"), onSelect: () => later(item.id) }] : []),
+    ...(cardOffer(offered, "dismiss", true).offered ? [{ key: "dismiss", label: t("assistant-task-actions.dismiss_draft"), detail: t("assistant-task-actions.dismiss_draft_detail"), onSelect: () => void dismiss() }] : []),
+  ];
   return (
     <div className="flex flex-col gap-2.5 rounded-card bg-surface p-4 shadow-card" data-testid="message-card">
       <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink-2">
@@ -153,7 +161,7 @@ export default function MessageDraft({ item, tasks }: { item: FeedItem; tasks: D
         <span id={headingId} className={cx("flex items-center gap-1 text-[12px] font-semibold", sent ? "text-green" : filed || dismissed ? "text-ink-2" : "text-accent")}>
           <Icon name={sent ? "check" : filed || dismissed ? "archive" : "pencil"} size={12} />
           {sent ? t("assistant-task-actions.replied_as_you") : dismissed ? t("assistant-task-actions.dismiss_draft") : filed ? t("assistant-task-actions.filed_title") : t("assistant-task-actions.draft_from_progress")}
-          {sent && <span className="ml-auto font-normal text-ink-3">{clock(sent.at)}</span>}
+          {sent && <When at={sent.at} className="ml-auto font-normal text-ink-3" />}
         </span>
         {!resolved ? (
           // Named by the visible heading above it; the global focus ring covers only buttons and links, so it draws its own.
@@ -173,18 +181,14 @@ export default function MessageDraft({ item, tasks }: { item: FeedItem; tasks: D
       {filed && <div className="text-[12px] text-ink-2">{t("assistant-task-actions.filed_not_sent")}</div>}
       {dismissed && <div className="text-[12px] text-ink-2">{t("assistant-task-actions.dismissed_not_sent")}</div>}
       {!resolved && (
-        // Send is the card's one answer; Later and Don't handle are in ⋯, as on a decision (#23314)
+        // Send is the card's one answer; Later and Don't handle are in ⋯, as on a decision (#23314), where the hub offers
+        // them (`body.card`, #24222)
         <div className="flex items-center gap-2">
-          <Button tone="accent" busy={busy} disabled={!!blank || !draft.trim() || !sender.canSend || tone.converting} onClick={send} className="min-h-11 flex-1">
+          <Button tone="accent" busy={busy} disabled={!!blank || !draft.trim() || !sender.canSend || tone.converting} onClick={send} className="min-h-11 flex-1" testId="message-draft-send">
             {t("assistant-task-actions.send")}
           </Button>
-          <IconButton icon="more" label={t("assistant-task-actions.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={busy} size={44} />
-          {menu.anchor && (
-            <Menu anchor={menu.anchor} onClose={menu.close} side="top" align="right" width={264} items={[
-              { key: "later", label: t("assistant-task-actions.later"), detail: t("assistant-task-actions.later_detail"), onSelect: () => later(item.id) },
-              { key: "dismiss", label: t("assistant-task-actions.dismiss_draft"), detail: t("assistant-task-actions.dismiss_draft_detail"), onSelect: () => void dismiss() },
-            ]} />
-          )}
+          {aside.length > 0 && <IconButton icon="more" label={t("assistant-task-actions.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={busy} size={44} />}
+          {aside.length > 0 && menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" align="right" width={264} items={aside} />}
         </div>
       )}
     </div>

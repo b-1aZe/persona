@@ -85,7 +85,7 @@ func (m Module) Register(h modapi.Host) error {
 			return err
 		}
 	}
-	if err := h.AddSetting(ownerWordsTriageSetting()); err != nil {
+	if err := h.AddSetting(ownerWordsTriageSetting(h.Prompts())); err != nil {
 		return err
 	}
 	// The module owns the loop. Each round reads the current opt-in (docs/assistant/owner-utterances.md "Triage").
@@ -95,7 +95,10 @@ func (m Module) Register(h modapi.Host) error {
 			return err
 		}
 	}
-	return registerProgress(h, words, config)
+	if err := registerProgress(h, words, config); err != nil {
+		return err
+	}
+	return registerWindow(h, words, config, todos)
 }
 
 // ownerWordsTriageJob is the background job that runs the triage of the owner's words.

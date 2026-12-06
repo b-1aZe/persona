@@ -12,7 +12,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -144,7 +147,8 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 			list[i].Todo = s.withBriefFrom(list[i].Todo, links)
 		}
 		if a, ok := asks[list[i].ID]; ok {
-			list[i].Ask = &a
+			list[i].Ask = &a // with its card (#24104), worked out from the row as the list projects it
+			a.Card = projection.DecisionCard(projectionFacts(list[i], nil, loc), len(a.Questions) > 0)
 		}
 		if o, ok := s.orphanOf(list[i].ID); ok && list[i].DoneAt == nil {
 			list[i].Orphaned = &o
@@ -289,7 +293,7 @@ func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapsh
 // (todo_timeline.go, #10465), plus the latest auditable context handoff when present (#12980).
 type todoItem struct {
 	Todo json.RawMessage `json:"todo"`
-	assistantwire.TodoItemDetail
+	assistantwire.TodoReconcileDetail
 	Handoff *TodoContextHandoff `json:"handoff,omitempty"`
 }
 
@@ -319,7 +323,7 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 	if i == -1 {
 		return listedTodo{}, nil, false, nil
 	}
-	p := s.projectTodoReads(ctx, list, s.todoViewNow(), s.todoSupersededFor(list), cfg, true, legacy)
+	p := s.projectTodoReads(ctx, list, s.todoViewNow(), s.todoSupersededFor(list, s.todoViewNow()), cfg, true, legacy)
 	if p.err != nil {
 		return listedTodo{}, nil, false, p.err
 	}
@@ -379,6 +383,7 @@ func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string
 func (s *Service) todoViewRoutes() {
 	s.todoDeliverableRoutes()
 	s.todoJourneyRoutes()
+	s.todoReconcileRoutes()
 	// GET /api/v1/todos/{id}: one to-do as GET /api/v1/todos lists it, its view included, and what the paper shows of
 	// its history (todoItemDetail; an extension's token as todoTimelineOf reads it) → {"todo": row, "rounds",
 	// "rounds_total", "recap"?, "results"?}; an unknown id 404 todo_not_found, as is one an extension is not shown
@@ -416,12 +421,25 @@ func (s *Service) todoViewRoutes() {
 				return
 			}
 			// Its runs' sessions as its view read them: the timeline asks no computer again.
-			item := todoItem{Todo: raw, TodoItemDetail: s.todoItemDetail(r.Context(), t.Todo, raw, sessions, ext)}
+			item := todoItem{Todo: raw, TodoReconcileDetail: assistantwire.TodoReconcileDetail{TodoItemDetail: s.todoItemDetail(r.Context(), t.Todo, raw, sessions, ext)}}
 			if ext && !s.extensionTodoAllowed(r.Context(), w, id, &t.Todo, sessionsReadMap(sessions)) {
 				return
 			}
 			if !ext {
 				item.Handoff = s.latestTodoContextHandoff(r.Context(), t.ID)
+			}
+			if fullRole(r) {
+				store, _ := s.store().(reconcile.Store)
+				proposals, proposalErr := reconcile.ListProposals(r.Context(), store, t.ID)
+				if proposalErr != nil {
+					s.logf("todo %s: reconcile proposals: %v", t.ID, proposalErr)
+				} else {
+					item.ReconcileProposals = proposals
+					web := s.webBase(r.Context())
+					for i := range item.ReconcileProposals {
+						item.ReconcileProposals[i].DeepLink = todoLink(web, string(proposals[i].TodoID))
+					}
+				}
 			}
 			apierr.WriteJSON(w, item)
 		}
@@ -437,12 +455,26 @@ func (s *Service) todoViewRoutes() {
 	})
 }
 
-// overviewDigestRoutes registers the server-owned overview digest (PR-D2). Scoring, clustering and the HTTP
-// handler live in internal/assistant/overviewdigest; this is the thin root seam that supplies the hydrated read
-// rows, category/direction names, open-row lifecycle columns and schedule backoff state. The route pattern is
-// assistantwire.RouteOverviewDigest, so the hub relays it and TestRoutesAreTheWireOnes stays exact.
+func (s *Service) todoReconcileRoutes() {
+	store, _ := s.store().(reconcile.Store)
+	record := func(ctx context.Context, decision db.TodoDecisionRow) error {
+		todoStore, _ := s.store().(todoStore)
+		if todoStore == nil {
+			return errNoDecisionStore
+		}
+		_, err := s.saveTodoDecision(ctx, todoStore, decision)
+		return err
+	}
+	s.handle(assistantwire.RouteTodoReconcileConfirm, reconcile.ConfirmHandler(store, fullRole, record, s.ownerDoneTodo))
+	s.handle(assistantwire.RouteTodoReconcileDismiss, reconcile.DismissHandler(store, fullRole))
+}
+
+// overviewDigestRoutes registers the Overview's manager-owned read pair. Scoring/clustering and
+// attention aggregation stay in their application packages; this root seam supplies the digest's
+// hydrated input and the shared store/clock accessors. overviewdigest.Register owns both wire-route
+// registrations, so the hub standard-relays them and the assistant root does not grow.
 func (s *Service) overviewDigestRoutes() {
-	s.handle(assistantwire.RouteOverviewDigest, overviewdigest.Handler(s))
+	overviewdigest.Register(s, s.handle, func() any { return s.store() }, s.todoViewNow)
 }
 
 // OverviewDigestInput implements overviewdigest.Source over the same hydrated read as GET /api/v1/todos.
@@ -488,7 +520,7 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 			PartOf:         strings.TrimSpace(t.PartOf),
 			After:          slices.Clone(t.After),
 			ConversationID: wireids.ConversationID(t.ConversationID),
-			Origin:         t.Origin,
+			Origin:         t.Origin, MergedInto: assistantwire.OverviewDigestID(t.MergedInto), ReopenedAt: overviewdigest.TimeValue(t.ReopenedAt),
 		}
 		if lr, ok := life[t.ID]; ok {
 			item.LifecycleState = assistantwire.OverviewLifecycleState(lr.State())
@@ -496,23 +528,17 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 			item.ReviewAt = overviewdigest.TimeValue(lr.ReviewAt())
 		}
 		if t.Ask != nil {
-			if !t.Ask.AskedAt.IsZero() {
-				item.WaitingSince = t.Ask.AskedAt
-			}
-			item.AskWaiting = true
-			if why := strings.TrimSpace(t.Ask.WhyOwner); why != "" {
-				item.PushLevel = overviewdigest.PushLevelForWhyOwner(why)
-				item.Irreversible, item.Outward = overviewdigest.HintsFromWhyOwner(why)
-			}
+			overviewdigest.ApplyAskHydration(&item, t.ID, t.Ask.TodoDecisionAsk)
 		} else if strings.HasPrefix(t.ID, "todo_od_") && s.outsideBackingPending(t.ID) {
 			// An outside decision's backing to-do may not carry the hydrated ask in this read; the accept book
 			// is the durable pending truth.
 			item.AskWaiting = true
+			item.WaitingKind = assistantwire.OverviewDigestWaitDecision
 			item.Kind = assistantwire.OverviewDigestKindDecision
 		}
 		in.Items = append(in.Items, item)
 	}
-	for _, task := range s.tasksView(ctx, nil) {
+	for _, task := range s.schedule().TasksView(ctx, nil) {
 		in.Tasks = append(in.Tasks, assistantwire.OverviewDigestTask{
 			ID:                  assistantwire.OverviewDigestID(task.ID),
 			Title:               task.Title,

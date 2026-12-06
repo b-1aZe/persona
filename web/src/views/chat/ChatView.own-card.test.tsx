@@ -216,8 +216,9 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     expect(card()).not.toBeNull();
     expect(host.querySelector("[data-decision-pager]")?.contains(card())).toBe(true);
     expect(card()?.textContent).toContain(t("approval-action.action_remote_command"));
-    act(() => card()!.querySelector<HTMLButtonElement>("button[aria-controls]")!.click());
-    expect(card()?.querySelector("[data-approval-command]")?.textContent).toContain("ssh vps");
+    // Details opens beside the chat (a sheet here, #24195)
+    act(() => card()!.querySelector<HTMLButtonElement>("[data-testid=approval-details-toggle]")!.click());
+    expect(document.querySelector("[data-approval-command]")?.textContent).toContain("ssh vps");
     expect(button(t("chat-interactions.allow"))).toBeDefined();
     expect(button(t("chat-interactions.deny"))).toBeDefined();
   });
@@ -363,7 +364,11 @@ describe("cards the chat's own turn waits on", () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
     act(() => above()!.querySelector<HTMLButtonElement>(`[aria-label="${t("assistant-tasks.next_decision")}"]`)!.click());
-    const skip = [...(card(skippableQuestion.id)?.querySelectorAll<HTMLButtonElement>("[data-decision-actions] button") ?? [])]
+    // a question keeps Skip in its ⋯ (#23278)
+    const more = card(skippableQuestion.id)?.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`);
+    expect(more?.disabled).toBe(false);
+    act(() => more!.click());
+    const skip = [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")]
       .find((b) => b.textContent?.trim() === t("chat-interactions.decision_skip_label"));
     expect(skip).toBeDefined();
     expect(skip?.disabled).toBe(false);

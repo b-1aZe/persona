@@ -1,4 +1,5 @@
 import type { TodoReadMetadata } from "./todo-board-wire";
+import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
 import type { PromptCache } from "./prompt-cache-wire";
 import type { UsageCard } from "./tokens";
@@ -68,6 +69,8 @@ export interface Machine {
   hub_name?: string;
   machine_uid?: string;
   route?: { via: string; hops: number; rtt_ms?: number };
+  /** Its own desktop over VNC (#18142): only for a Linux computer while the hub's screen-share module is on (lib/desktop.ts desktopEntry). */
+  desktop?: import("./desktop").MachineDesktop;
   /** Operating it through Cua Driver (the hub's extension cua, docs/extensions/computer-use.md): only while the extension is on and it is a Mac. */
   computer?: {
     enabled: boolean; installed?: boolean; daemon?: boolean; ready?: boolean; accessibility?: string; screen_recording?: string;
@@ -975,6 +978,8 @@ export interface BranchPayload {
   replaced_item_id?: string;
   superseded_by_item_id?: string;
   version_index: number;
+  total?: number;
+  return_version_index?: number;
   kind: BranchKind;
   source?: BranchSource;
   read_only: boolean;
@@ -1206,8 +1211,13 @@ export interface Interaction {
   summary?: string;
   /** A finished independent session review's finding count, full report, and hidden reviewer (#1808). */
   review_count?: number;
+  blocking_count?: number;
   review_report?: string;
   reviewer_session_id?: string;
+  reviewer_launcher?: string;
+  reviewer_model?: string;
+  review_kind?: "code" | "plan" | "decision";
+  review_content_hash?: string;
   screen?: string;
   secret?: boolean;
   dialog?: ScreenDialog;
@@ -1257,6 +1267,9 @@ export interface Interaction {
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;
+  /** The card's class and its secondary actions as the hub declares them (#24104, lib/card-actions.ts); absent from a
+   *  hub before it, where each card works its actions out as before. */
+  card?: PendingCard;
   /** Whether this assistant command-gate permission card can detach from its initial hook wait while remaining open for the owner. */
   detachable?: boolean;
   /** What a permission card needs filled in before it is approved (a password): such a card is never approved in one tap. */
@@ -1280,6 +1293,7 @@ export interface Interaction {
 
 /** The assistant's context on a question it left to the user (Interaction.delegate). */
 export interface Delegate {
+  links?: import("./card-links-wire").TodoCardLink[];
   what?: string;
   why_now?: string;
   /** The answer it recommends: an option's label when the question has options. */

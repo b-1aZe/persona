@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var (
@@ -269,6 +270,19 @@ const DoneByReview = "review"
 // DoneByCancelled marks a cancelled task; further agent work cannot reopen it (#1851).
 const DoneByCancelled = "cancelled"
 
+// TodoSpaceKey computes the unified machine/space key used by stored todo-space links.
+func TodoSpaceKey(machineID, space string) string {
+	if machineID == "" || space == "" {
+		return ""
+	}
+	return machineID + "/" + space
+}
+
+// SessionSpaceKey applies the session's display-name/ID preference before forming its todo-space key.
+func SessionSpaceKey(machineID string, c proto.Session) string {
+	return TodoSpaceKey(machineID, cmp.Or(c.SpaceName, c.SpaceID))
+}
+
 type TodoSpaceRow struct {
 	TodoID    string    `json:"todo_id"`
 	MachineID string    `json:"machine_id"`
@@ -502,7 +516,11 @@ type TodoEdit struct {
 	Title, Notes *string
 	InboxItem    *string
 	Done         *bool
-	Quiet        *bool
+	// ExpectedRun binds a done transition to the reopen/run identity observed before an asynchronous boundary.
+	ExpectedRun *TodoRun
+	// DoneReason optionally records the owner's evidence summary when Done is true; existing edits leave it empty.
+	DoneReason *string
+	Quiet      *bool
 	// CloseGuard reads the caller's current in-memory close protections while the edit can still be rolled back.
 	// It must not access the database.
 	CloseGuard func() error
@@ -563,7 +581,11 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 	if e.Done != nil {
 		if *e.Done {
 			if cur.DoneAt == nil || cur.StartError != "" {
-				cur.projectCompletion(&at, "", "", "")
+				reason := ""
+				if e.DoneReason != nil {
+					reason = *e.DoneReason
+				}
+				cur.projectCompletion(&at, "", reason, "")
 			}
 		} else {
 			if cur.DoneAt != nil || e.RestartWorkAt != nil {
@@ -712,7 +734,7 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 		return nil, err
 	}
 	if e.Done != nil {
-		if err := writeTodoDoneEdit(ctx, tx, cur, *e.Done, reopening, machine); err != nil {
+		if err := writeTodoDoneEdit(ctx, tx, cur, *e.Done, reopening, machine, e.ExpectedRun); err != nil {
 			return nil, err
 		}
 	}
@@ -746,9 +768,12 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	return cur, nil
 }
 
-func writeTodoDoneEdit(ctx context.Context, tx pgx.Tx, row *TodoRow, done, reopening bool, machine TodoStateMachine) error {
+func writeTodoDoneEdit(ctx context.Context, tx pgx.Tx, row *TodoRow, done, reopening bool, machine TodoStateMachine, expectedRun *TodoRun) error {
 	edit, err := readTodoStateEdit(ctx, tx, row.ID, machine)
 	if err != nil {
+		return err
+	}
+	if err := edit.checkRun(expectedRun); err != nil {
 		return err
 	}
 	var change TodoStateRecord

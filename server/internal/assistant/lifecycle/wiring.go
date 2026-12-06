@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/assistant/freshness"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -15,16 +16,16 @@ import (
 // A store that does not implement the lifecycle surfaces (a bare test Service without a database) makes the loop a
 // no-op, matching the root's other optional background loops.
 func RunRootLoop(ctx context.Context, store any, standby func(context.Context) bool,
-	reconcileManualDecision func(context.Context, db.TodoDecisionRow), logf func(format string, args ...any),
+	reconcileManualDecision func(context.Context, db.TodoDecisionRow), logf func(format string, args ...any), opts ...RunnerOption,
 ) {
 	items, _ := store.(ItemStore)
 	settings, _ := store.(SettingsReader)
 	if items == nil || settings == nil {
 		return
 	}
-	NewRunner(items, settings,
-		WithStandby(standby),
-		WithManualDecisionReconciler(reconcileManualDecision),
-		WithLogger(logf),
-	).Run(ctx)
+	opts = append([]RunnerOption{WithStandby(standby), WithManualDecisionReconciler(reconcileManualDecision), WithLogger(logf)}, opts...)
+	if sources, ok := store.(freshness.Store); ok {
+		opts = append(opts, WithFreshness(freshness.New(sources, nil)))
+	}
+	NewRunner(items, settings, opts...).Run(ctx)
 }

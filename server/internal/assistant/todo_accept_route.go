@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -52,6 +53,7 @@ func (s *Service) todoAcceptRoute() {
 			apierr.Write(w, http.StatusBadRequest, errors.New("asked_at is required"))
 			return
 		}
+		preHash, preRec := s.secondOpinionDecisionSnapshot(ctx, r.PathValue("id"))
 		var result acceptResult
 		var err error
 		switch {
@@ -133,19 +135,20 @@ func (s *Service) todoAcceptRoute() {
 		if err != nil { // another delivery failure: nothing typed or taken, the button works again
 			// In the request's language, the reason too when the hub words it (an offline computer, no agent).
 			writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", i18n.Err("assistant-reports.accept_not_taken",
-				i18n.Args{"error": clip(oneLine(i18n.Localize(err, s.requestCtxLang(r.Context()))), 120)}))
+				i18n.Args{"error": clip(oneLine(i18n.Localize(err, s.models().RequestCtxLang(r.Context()))), 120)}))
 			return
 		}
 		if !result.taken {
 			apierr.Write(w, http.StatusConflict, i18n.Err("assistant-feishu_cards.already_handled"))
 			return
 		}
+		s.recordSecondOpinionDecisionOutcome(ctx, r.PathValue("id"), secondopinionadapt.ClassifyDecisionAcceptAction(in.Option, in.Response, preRec, in.Answers != nil), preHash)
 		reply := acceptRouteReply{OK: true}
 		if result.undelivered != nil {
-			reply.Delivered, reply.Reason = "none", decisionNotDeliveredReason(result.undelivered, s.requestCtxLang(r.Context()))
+			reply.Delivered, reply.Reason = "none", decisionNotDeliveredReason(result.undelivered, s.models().RequestCtxLang(r.Context()))
 		} else if result.supervisorHandled {
 			reply.Delivered = "none"
-			reply.Reason = i18n.T(s.requestCtxLang(r.Context()), "assistant-reports.finding_drop_for_supervisor")
+			reply.Reason = i18n.T(s.models().RequestCtxLang(r.Context()), "assistant-reports.finding_drop_for_supervisor")
 		}
 		apierr.WriteJSON(w, reply)
 	})

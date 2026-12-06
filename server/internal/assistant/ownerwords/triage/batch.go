@@ -28,11 +28,16 @@ const (
 	taskOffer        = 40
 	latestPerTask    = 3
 	correctionsShown = 10
+	// turnsBefore is how many turns before a line the model is shown; replyItems how many of the assistant's last items
+	// of its reply, before the owner's next message (db.SearchTurnReply).
+	turnsBefore = 1
+	replyItems  = 2
 	// hintSince is how far back a session's lines count for its hint.
 	hintSince = 24 * time.Hour
 	// How much of each text the model is shown, in characters.
 	textMax    = 1500
 	turnMax    = 300
+	replyMax   = 800 // an item of the assistant's reply: its answer, which a line is judged done by (#24292)
 	notesMax   = 300
 	latestMax  = 200
 	exampleMax = 300
@@ -63,12 +68,21 @@ type ground interface {
 	logf(format string, args ...any)
 }
 
-// judge is the model a batch asks, the language its reasons and titles are written in, and, for a dry run, where the
-// calls and what they spent are counted (nil: not counted).
+// judge is the model a batch asks, the language its reasons and titles are written in, for a dry run or a window run
+// where the calls and what they spent are counted (nil: not counted), and for a window run how many more tasks it may
+// open (nil: no limit).
 type judge struct {
 	model *ai.Client
 	lang  i18n.Lang
 	spent *spending
+	limit *newLimit
+}
+
+// newLimit is how many more tasks a window run may open (left), and whether a batch stopped at a line that would have
+// opened one more (reached).
+type newLimit struct {
+	left    int
+	reached bool
 }
 
 // spending is how many model calls a dry run made and what they spent.
@@ -200,7 +214,7 @@ func (b *batch) line(ctx context.Context, g ground, r db.OwnerUtteranceRow, hint
 		if err != nil {
 			g.logf("assistant: owner words triage: turns around a line on %s: %v", r.MachineID, err)
 		}
-		line.Before, line.After = turns(before), turns(after)
+		line.Before, line.After = turns(before, false), turns(after, true)
 	}
 	if r.Channel == db.UtteranceChannelTerminal || rule == ruleOwnerInput {
 		key := r.MachineID + "\x00" + r.SessionID
@@ -222,17 +236,23 @@ func (b *batch) line(ctx context.Context, g ground, r db.OwnerUtteranceRow, hint
 	return line
 }
 
-// turns are the turns around a line as the model is shown them, each cut short.
-func turns(rows []db.SearchItemRow) []prompts.OwnerWordsTriageTurn {
+// turns are the turns around a line as the model is shown them, each cut short: an assistant's reply after it less so,
+// since it says whether the line was done then and there (#24292).
+func turns(rows []db.SearchItemRow, reply bool) []prompts.OwnerWordsTriageTurn {
 	var out []prompts.OwnerWordsTriageTurn
 	for _, t := range rows {
-		out = append(out, prompts.OwnerWordsTriageTurn{Role: t.Role, Text: textfmt.Clip(textfmt.OneLine(t.Body), turnMax)})
+		limit := turnMax
+		if reply && t.Role == "assistant" {
+			limit = replyMax
+		}
+		out = append(out, prompts.OwnerWordsTriageTurn{Role: t.Role, Text: textfmt.Clip(textfmt.OneLine(t.Body), limit)})
 	}
 	return out
 }
 
 // write writes what each line became, through g: a new task is created before the lines that join it, and a line
-// whose new task could not be created stays pending, with the lines that join it.
+// whose new task could not be created stays pending, with the lines that join it. Once j's limit is used up, the line
+// that would open one more task and every line after it stay pending (j.limit.reached).
 func (b *batch) write(ctx context.Context, g ground, j judge, sorted []sortingadapt.Record, model string, report *modapi.OwnerUtteranceTriageReport) {
 	now := time.Now().UTC()
 	opened := map[string]string{} // line id → the task it opened
@@ -254,10 +274,17 @@ func (b *batch) write(ctx context.Context, g ground, j judge, sorted []sortingad
 			s.Triage.Triage = "task:" + task
 			s.Link = &db.TaskWordsLink{UtteranceID: r.ID, TaskID: task, By: db.TaskWordsByTriage, At: now}
 		case modapi.OwnerUtteranceVerdictNewTask:
+			if j.limit != nil && j.limit.left <= 0 {
+				j.limit.reached = true
+				return // a window run opens no more: this line and the rest of the batch stay pending
+			}
 			task := taskIDFor(r.ID)
 			if err := b.open(ctx, g, task, rec, r); err != nil {
 				g.logf("assistant: owner words triage: open a task for a line on %s: %v", r.MachineID, err)
 				continue
+			}
+			if j.limit != nil {
+				j.limit.left--
 			}
 			opened[rec.Line] = task
 			lane := b.lanes[rec.Lane]
@@ -319,7 +346,7 @@ func taskIDFor(id int64) string {
 // model's name. Only a failed call is an error: an answer that holds no object is an answer that does not hold.
 func ask(ctx context.Context, j judge, system, user string) (string, string, error) {
 	req := ai.Request{System: system, Messages: []ai.Message{{Role: ai.RoleUser, Content: user}}, MaxTokens: maxTokens}
-	for attempt := 0; ; attempt++ {
+	for attempt, tries := 0, 1; ; {
 		cctx, cancel := context.WithTimeout(ctx, callTimeout)
 		r, err := j.model.Chat(cctx, req)
 		cancel()
@@ -328,7 +355,16 @@ func ask(ctx context.Context, j judge, system, user string) (string, string, err
 			j.spent.usage = j.spent.usage.Add(r.Usage)
 		}
 		if err != nil {
-			return "", "", err
+			if !retryable(err) || tries == callTries {
+				return "", "", err
+			}
+			select {
+			case <-ctx.Done():
+				return "", "", err
+			case <-time.After(retryWait << (tries - 1)):
+			}
+			tries++
+			continue
 		}
 		obj, oerr := ai.FirstObject(r.Text)
 		if oerr == nil {
@@ -338,7 +374,21 @@ func ask(ctx context.Context, j judge, system, user string) (string, string, err
 			return "", r.Model, nil
 		}
 		req.MaxTokens *= 2
+		attempt++
 	}
+}
+
+// callTries is how many times one call is made when it fails in a way the same call may not (#24292): a stream that
+// stopped partway ("unexpected EOF"), a reset connection, an upstream's 5xx (ai.Transient). retryWait is the wait
+// before the second, doubled before the third; a var so tests shorten it.
+const callTries = 3
+
+var retryWait = 5 * time.Second
+
+// retryable: err is worth the same call once more. A call that ran out of its own time is not: callTimeout is long,
+// and the next would likely too.
+func retryable(err error) bool {
+	return ai.Transient(err) && !errors.Is(err, context.DeadlineExceeded)
 }
 
 // answerRow is one row of the model's answer, decoded strictly. New is a join written the other way round: an attach
@@ -528,7 +578,7 @@ func (g liveGround) corrections(ctx context.Context) ([]db.OwnerUtteranceRow, er
 func (g liveGround) around(ctx context.Context, machine, session, item string) ([]db.SearchItemRow, []db.SearchItemRow, error) {
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
-	return g.st.SearchTurnsAround(ctx, machine, session, item, 1, 1)
+	return g.st.SearchTurnReply(ctx, machine, session, item, turnsBefore, replyItems)
 }
 
 func (g liveGround) taskExists(ctx context.Context, id string) (bool, error) {
