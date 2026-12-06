@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
+	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -35,8 +36,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -332,7 +335,7 @@ type Service struct {
 	calls liveCalls
 	seq   uint64
 
-	startingAssistants assistantStarts // machine_privacy.go
+	startingAssistants sessionauth.Starts // machine_privacy.go
 
 	// running is Run's context: it ends when the service stops (runCtx).
 	running atomic.Pointer[context.Context]
@@ -677,8 +680,9 @@ func New(o Options) *Service {
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
-	reg.Register(source.NewModule(ownerWordsHost{s, s})) // owner_messages (ownerwords/source; its host: owner_agent_words.go)
-	reg.Register(turnchanges.NewModule(s))               // the Changed files card's switch (#23287)
+	reg.Register(source.NewModule(ownerWordsHost{s, s}))   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
+	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed: homeTerminalTools)
+	reg.Register(turnchanges.NewModule(s))                 // the Changed files card's switch (#23287)
 	registerAiSearch(reg, s)
 	s.resourceRoutes()
 	s.repositoryRoutes()
@@ -761,11 +765,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, s.extensionReaderRequest(r))
 }
 
-// fullRole: the request came from a device that may do everything (RoleHeader; none: a test's own request).
-func fullRole(r *http.Request) bool {
-	role := r.Header.Get(RoleHeader)
-	return role == "" || role == roleFull
-}
+// fullRole: the request came from a device that may do everything (RoleHeader; none: a test's own request). The
+// components read it the same way, so the rule itself is requestrole.Full (#24453).
+func fullRole(r *http.Request) bool { return requestrole.Full(r) }
 
 // todoWriter says whether r may change todos: a full device, or an extension token. The hub relays an extension's
 // request only to the routes its granted scopes open (extwire.RouteScopes: todos.write), so reaching a todo write
