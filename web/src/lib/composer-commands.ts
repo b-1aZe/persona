@@ -42,7 +42,8 @@ export function canRequestTerminalClear(s: Session | undefined, features?: reado
 
 /** An older hub with the endpoint omits session_clear from its machine inventory. */
 export function canClearTerminalSession(s: Session | undefined, features?: readonly string[], target?: ClearTarget): boolean {
-  if (!s || !target?.online || target.session_clear === false || !canRequestTerminalClear(s, features)) return false;
+  if (!s || !target?.online || !canRequestTerminalClear(s, features)) return false;
+  if (target.session_clear !== undefined && target.session_clear !== "supported") return false;
   const st = activityOf(s);
   return st !== "working" && st !== "needs_you" && st !== "offline";
 }

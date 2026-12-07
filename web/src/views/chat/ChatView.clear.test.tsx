@@ -76,7 +76,7 @@ function render(sid = "c1", assistant = true) {
 let fetcher: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   captured.state = { main: "c1", features: ["assistant_main_clear"] };
-  captured.machines = [{ id: "hub", name: "Current computer", online: true, session_clear: true }];
+  captured.machines = [{ id: "hub", name: "Current computer", online: true, session_clear: "supported" }];
   captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", assistant: true } as Session;
   navigate.mockClear();
   toastMock.mockClear();
@@ -163,7 +163,7 @@ describe("/clear in terminal Agent sessions (#22891)", () => {
 
   it("uses the current execution computer for the slash palette when a session moves", () => {
     captured.state = { main: "c1", features: ["session_clear"] };
-    captured.machines.push({ id: "old", name: "Older computer", online: true, session_clear: false });
+    captured.machines.push({ id: "old", name: "Older computer", online: true, session_clear: "unsupported" });
     const listed = () => render("s1", false).commands.some((c) => c.word === "/clear");
 
     captured.session = agentSession({ agent: "claude" });
@@ -172,7 +172,7 @@ describe("/clear in terminal Agent sessions (#22891)", () => {
     captured.session = { ...captured.session, execution_machine_id: "old" };
     expect(listed()).toBe(false);
 
-    captured.machines[1] = { ...captured.machines[1], session_clear: true, online: false };
+    captured.machines[1] = { ...captured.machines[1], session_clear: "supported", online: false };
     expect(listed()).toBe(false);
 
     captured.machines[1] = { ...captured.machines[1], online: true };
@@ -181,7 +181,7 @@ describe("/clear in terminal Agent sessions (#22891)", () => {
 
   it("keeps a typed /clear on the structured server route when the node cannot clear", async () => {
     captured.state = { main: "c1", features: ["session_clear"] };
-    captured.machines = [{ id: "hub", name: "Older computer", online: true, session_clear: false }];
+    captured.machines = [{ id: "hub", name: "Older computer", online: true, session_clear: "unsupported" }];
     captured.session = agentSession({ agent: "claude" });
     const message = "Update Persona on Older computer to clear this Agent's context.";
     fetcher.mockResolvedValueOnce({
@@ -212,8 +212,9 @@ describe("/clear in terminal Agent sessions (#22891)", () => {
     expect(paths()).toEqual(["POST /api/v1/sessions/hub/s1/clear"]);
   });
 
-  it("calls POST /api/v1/sessions/{mid}/{sid}/clear and navigates to the new session ID for Claude/Codex", async () => {
+  it.each(["supported", undefined] as const)("uses the clear endpoint and follows the new session ID with reported support %s", async (support) => {
     captured.state = { main: "c1", features: ["session_clear"] };
+    captured.machines[0] = { ...captured.machines[0], session_clear: support };
     captured.session = agentSession({ agent: "codex" });
     fetcher.mockImplementation(async (url: string) => {
       if (url === "/api/v1/sessions/hub/s1/clear") {

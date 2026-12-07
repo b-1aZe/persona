@@ -3,7 +3,7 @@ import { agentCommands, canClearTerminalSession, hasSlashSkillQuery, paneClaude,
 import { t } from "../i18n";
 import { WORKFLOWS_COMMAND } from "./background-panel";
 import { LOOP_TEXT } from "./loop-command";
-import type { Session } from "./types";
+import type { Machine, Session } from "./types";
 import { PERMISSIONS_COMMAND } from "./permissions-command";
 
 const session = (o: Partial<Session>): Session => ({ machine_id: "m", session_id: "s", cwd: "/x", status: "idle", state: "idle", pane_id: "p1", ...o }) as Session;
@@ -42,8 +42,9 @@ describe("agentCommands", () => {
 
 describe("terminal session clear", () => {
   const withClear = [SESSION_CLEAR_FEATURE];
-  const ready = { online: true, session_clear: true };
-  const wordsWith = (s?: Session, features?: readonly string[], target: { online: boolean; session_clear?: boolean } = ready) =>
+  type Target = Pick<Machine, "online" | "session_clear">;
+  const ready: Target = { online: true, session_clear: "supported" };
+  const wordsWith = (s?: Session, features?: readonly string[], target: Target = ready) =>
     agentCommands(ALL, s, features, target).map((c) => c.text.trim());
 
   it("offers /clear to idle Claude, Codex, and Antigravity terminal Agents when session_clear is advertised", () => {
@@ -56,7 +57,8 @@ describe("terminal session clear", () => {
 
   it("does not offer structured or legacy /clear on an old or offline computer when the hub supports it", () => {
     const s = session({ agent: "claude" });
-    for (const target of [{ online: true, session_clear: false }, { ...ready, online: false }]) {
+    const unavailable: Target[] = [{ online: true, session_clear: "unsupported" }, { ...ready, online: false }];
+    for (const target of unavailable) {
       expect(canClearTerminalSession(s, withClear, target)).toBe(false);
       expect(wordsWith(s, withClear, target)).not.toContain("/clear");
     }
@@ -80,6 +82,12 @@ describe("terminal session clear", () => {
   it("keeps structured clear on an older hub that supports the endpoint but does not publish node support", () => {
     const s = session({ agent: "codex" });
     expect(wordsWith(s, withClear, { online: true })).toContain("/clear");
+  });
+
+  it("does not use the older-hub fallback for an unrecognized capability value", () => {
+    const s = session({ agent: "codex" });
+    const target = { online: true, session_clear: "future-status" } as unknown as Target;
+    expect(wordsWith(s, withClear, target)).not.toContain("/clear");
   });
 
   it("keeps legacy /clear fallback to idle pane Claude only when session_clear is absent", () => {

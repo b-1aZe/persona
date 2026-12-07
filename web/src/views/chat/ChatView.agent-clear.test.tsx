@@ -63,7 +63,7 @@ beforeEach(() => {
   history.replaceState(null, "", "/t/m1/w1/w1:t1/s1?view=chat&work=1");
   Object.assign(getState(), {
     loaded: true, features: ["session_clear"],
-    machines: [{ id: "m1", name: "Current computer", online: true, session_clear: true }, { id: "old", name: "Older computer", online: true, session_clear: false }],
+    machines: [{ id: "m1", name: "Current computer", online: true, session_clear: "supported" }, { id: "old", name: "Older computer", online: true, session_clear: "unsupported" }],
   });
   upsertSession({
     machine_id: "m1",

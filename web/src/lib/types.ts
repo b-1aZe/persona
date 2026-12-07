@@ -35,7 +35,8 @@ export interface Machine {
   herdr_version?: string;
   node_version?: string;
   session_image_preview?: boolean;
-  session_clear?: boolean;
+  /** Clear Context support on this computer. Older hubs omit the field. */
+  session_clear?: SessionClearSupport;
   node_mismatch?: boolean;
   deploying?: boolean;
   can_deploy?: boolean;
@@ -88,6 +89,8 @@ export interface Machine {
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
 }
+
+export type SessionClearSupport = "supported" | "unsupported";
 
 /** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
 export type OrcaChatStarts = "on" | "off";

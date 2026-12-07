@@ -104,14 +104,14 @@ func TestSessionClearCapabilityInMachineInventory(t *testing.T) {
 		{Machine: proto.Machine{ID: "older", Online: true}, Info: proto.NodeInfo{Protocol: nodeproto.Version, Version: "0.9.1"}, Connected: true},
 		{Machine: proto.Machine{ID: "away"}, Info: supported},
 	}}
-	check := func(currentReady bool) {
+	check := func(currentSupport string) {
 		t.Helper()
 		h.applyDeviceStatesFrom(devicesOwner, report)
 		w := modelsRequest(h, http.MethodGet, "/api/v1/machines", "")
 		var inventory struct {
 			Machines []struct {
 				ID    string `json:"id"`
-				Clear *bool  `json:"session_clear"`
+				Clear string `json:"session_clear"`
 			} `json:"machines"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &inventory); w.Code != http.StatusOK || err != nil {
@@ -121,19 +121,23 @@ func TestSessionClearCapabilityInMachineInventory(t *testing.T) {
 			t.Fatalf("expected three computers, got %s", w.Body)
 		}
 		for _, m := range inventory.Machines {
-			if want := currentReady && m.ID == "current"; m.Clear == nil || *m.Clear != want {
-				t.Errorf("%s: want session_clear = %v in %s", m.ID, want, w.Body)
+			want := "unsupported"
+			if m.ID == "current" {
+				want = currentSupport
+			}
+			if m.Clear != want {
+				t.Errorf("%s: session_clear = %q, want %q", m.ID, m.Clear, want)
 			}
 		}
 	}
-	check(true)
+	check("supported")
 	report.Machines[0].WarmUntil = time.Now().Add(time.Minute)
-	check(false)
+	check("unsupported")
 	report.Machines[0].WarmUntil = time.Time{}
-	report.Machines[0].Machine.SessionClear = new(false)
-	check(false)
-	report.Machines[0].Machine.SessionClear = new(true)
-	check(true)
+	report.Machines[0].Machine.SessionClear = proto.SessionClearUnsupported
+	check("unsupported")
+	report.Machines[0].Machine.SessionClear = proto.SessionClearSupported
+	check("supported")
 }
 
 func TestSessionClearKeepsCodexTitleFromNamingLedger(t *testing.T) {

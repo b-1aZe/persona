@@ -246,13 +246,13 @@ func (m *Machine) snapshot() proto.Machine {
 		can, why := m.canDeployLocked()
 		s.CanDeploy, s.DeployReason = &can, why
 	}
-	if s.SessionClear == nil {
+	if s.SessionClear == proto.SessionClearUnreported {
 		// An older manager still reports the handshake and its reconnect window.
-		s.SessionClear = new(m.online && (m.snap == nil || s.Online) && m.warmUntil.IsZero() && s.NodeIncompatible == "" &&
+		s.SessionClear = proto.SessionClearSupportOf(m.online && (m.snap == nil || s.Online) && m.warmUntil.IsZero() && s.NodeIncompatible == "" &&
 			m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionClear))
 	}
 	if !m.online {
-		s.SessionClear = new(false)
+		s.SessionClear = proto.SessionClearUnsupported
 	}
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
