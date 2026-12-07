@@ -2,6 +2,7 @@ import type { TodoReadMetadata } from "./todo-board-wire";
 import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
 import type { PromptCache } from "./prompt-cache-wire";
+import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
@@ -89,8 +90,6 @@ export interface Machine {
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
 }
-
-export type SessionClearSupport = "supported" | "unsupported";
 
 /** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
 export type OrcaChatStarts = "on" | "off";

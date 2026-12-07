@@ -134,9 +134,9 @@ func TestSessionClearCapabilityInMachineInventory(t *testing.T) {
 	report.Machines[0].WarmUntil = time.Now().Add(time.Minute)
 	check("unsupported")
 	report.Machines[0].WarmUntil = time.Time{}
-	report.Machines[0].Machine.SessionClear = proto.SessionClearUnsupported
+	report.Machines[0].Machine.SessionClear = proto.SessionClearSupportUnsupported
 	check("unsupported")
-	report.Machines[0].Machine.SessionClear = proto.SessionClearSupported
+	report.Machines[0].Machine.SessionClear = proto.SessionClearSupportSupported
 	check("supported")
 }
 

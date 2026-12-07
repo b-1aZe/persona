@@ -124,21 +124,15 @@ type Machine struct {
 	Paths []MachinePath `json:"paths,omitempty"`
 }
 
-// SessionClearSupport names the states a machine can report for terminal context clearing.
-type SessionClearSupport string
-
-const (
-	SessionClearUnreported  SessionClearSupport = "" // An older peer omitted the field.
-	SessionClearSupported   SessionClearSupport = "supported"
-	SessionClearUnsupported SessionClearSupport = "unsupported"
-)
+// SessionClearUnreported is the zero value left when an older peer omits the field.
+const SessionClearUnreported SessionClearSupport = ""
 
 // SessionClearSupportOf is the reported state for the current node connection.
 func SessionClearSupportOf(available bool) SessionClearSupport {
 	if available {
-		return SessionClearSupported
+		return SessionClearSupportSupported
 	}
-	return SessionClearUnsupported
+	return SessionClearSupportUnsupported
 }
 
 // OrcaChatStarts is Machine.OrcaChatStarts, a closed set: the switch "Start new Agents as Orca chats" on a computer

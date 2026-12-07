@@ -5,6 +5,7 @@ import { WORKFLOWS_COMMAND } from "./background-panel";
 import { canSwitchModel, isModelCommand, requestModelPicker } from "./model-switch";
 import { hasLoop, LOOP_TEXT } from "./loop-command";
 import { sessionCan, activityOf } from "./format";
+import { parseSessionClearSupport } from "./session-clear-support-wire";
 import type { Machine, Session } from "./types";
 import { canPickPermissions, isPermissionsCommand, PERMISSIONS_COMMAND, requestPermissionPicker } from "./permissions-command";
 
@@ -43,7 +44,7 @@ export function canRequestTerminalClear(s: Session | undefined, features?: reado
 /** An older hub with the endpoint omits session_clear from its machine inventory. */
 export function canClearTerminalSession(s: Session | undefined, features?: readonly string[], target?: ClearTarget): boolean {
   if (!s || !target?.online || !canRequestTerminalClear(s, features)) return false;
-  if (target.session_clear !== undefined && target.session_clear !== "supported") return false;
+  if (target.session_clear !== undefined && parseSessionClearSupport(target.session_clear) !== "supported") return false;
   const st = activityOf(s);
   return st !== "working" && st !== "needs_you" && st !== "offline";
 }

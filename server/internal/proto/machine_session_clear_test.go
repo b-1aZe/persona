@@ -11,8 +11,8 @@ func TestMachineSessionClearWireStates(t *testing.T) {
 		wire    string
 	}{
 		{SessionClearUnreported, ""},
-		{SessionClearSupported, `"supported"`},
-		{SessionClearUnsupported, `"unsupported"`},
+		{SessionClearSupportSupported, `"supported"`},
+		{SessionClearSupportUnsupported, `"unsupported"`},
 	} {
 		body, err := json.Marshal(Machine{SessionClear: tc.support})
 		if err != nil {

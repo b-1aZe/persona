@@ -313,12 +313,12 @@ func TestMachineSnapshotClearRequiresLivePeer(t *testing.T) {
 	d := newTestDevices(t)
 	m := newMachine(d, MachineConfig{ID: "target", Kind: "local"})
 	m.online, m.peer, m.info = true, newTestPeer(t), current("new")
-	if clear := m.snapshot().SessionClear; clear != proto.SessionClearSupported {
+	if clear := m.snapshot().SessionClear; clear != proto.SessionClearSupportSupported {
 		t.Fatalf("connected node that announces clear: got %q, want supported", clear)
 	}
 	m.peer = nil // planned reconnect keeps the machine displayed online
 	snapshot := m.snapshot()
-	if !snapshot.Online || snapshot.SessionClear != proto.SessionClearUnsupported {
+	if !snapshot.Online || snapshot.SessionClear != proto.SessionClearSupportUnsupported {
 		t.Fatalf("reconnecting node must report unsupported, got %+v", snapshot)
 	}
 }

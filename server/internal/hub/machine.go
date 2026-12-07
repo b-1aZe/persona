@@ -252,7 +252,7 @@ func (m *Machine) snapshot() proto.Machine {
 			m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionClear))
 	}
 	if !m.online {
-		s.SessionClear = proto.SessionClearUnsupported
+		s.SessionClear = proto.SessionClearSupportUnsupported
 	}
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
