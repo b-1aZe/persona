@@ -560,6 +560,38 @@ changes in it, and polling needs no new route, capability or event.
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
 
+### A Today card row's time (`at` on `done`, `pending_review`, `waiting`, #25119)
+
+An optional time on each task row of the Today card's body, the key `failed` rows already have. No route, column or
+capability.
+
+| Pair | What happens |
+| --- | --- |
+| New manager, older client | The client ignores `at` and shows the rows as before. |
+| New client, older manager | No `at`: the client shows the row without a time. |
+| New client, card made before the change | The day's card is kept as made: its rows have no `at` until the next day's card. |
+
+### An activity's summary and the Agent's own words (`activity_summary`, `activity_original`, #24549)
+
+Two optional session fields the manager works out from the node's `activity` line, with words the hub already has in
+each language; `activity` itself is unchanged. No route, capability or node change.
+
+| Pair | What happens |
+| --- | --- |
+| New manager, older client | The client ignores both fields and shows `activity` as before. |
+| New client, older manager | No summary: the client shows "Step n/m" from `plan`, or `activity` without a plan, as it decides. |
+| New manager, older or newer node | A line the manager does not know (another node version's wording) gets no summary and no original; `activity` passes as before. |
+
+Since #24758 the node also sends `activity_original` itself: the words its line quotes, the first line up to 400
+characters, where the 40-character line clips them. The manager keeps those words when the line quotes some.
+
+| Pair | What happens |
+| --- | --- |
+| New node, older manager | The manager sets `activity_original` from the line as before, over the node's: the words stay clipped. |
+| Older node, new manager | No words from the node: the manager takes the line's, clipped, as before. |
+| New node, hub older than #24549 | The hub's session type has no `activity_original` and drops it on the way to the manager: the line's words, clipped. |
+| New node, new manager | The opened row gets the whole words; a line that quotes none, or one the manager does not know, still gets no original. |
+
 ### A pending card's class and actions (`card`, #24104)
 
 `card` (`PendingCard`: `card_class` and the ordered `actions`) is a new optional field on an Agent's card (written by
@@ -574,7 +606,7 @@ column or capability.
 
 ### `ask_user` visual evidence
 
-`context_view` is an additive, optional JSON object on the manager's `ask_user` input and on the `Interaction` it creates. A new manager accepts a complete, read-only UI v14 View of up to 32 KiB with a required plain-text fallback of up to 2,000 characters. That byte limit applies to tool input. Persistence and transport may reformat the JSON. Questions, their options, and their answers retain their existing wire format. The field adds no route or database column.
+`context_view` is an additive, optional JSON object on the manager's `ask_user` input and on the `Interaction` it creates. A new manager accepts a complete, read-only View of up to 32 KiB with a required plain-text fallback of up to 2,000 characters. UI v15 adds static `graph` to the display subset, including edge `label` and `tone` and graph `steps`. Static table `sortable` and `cell_styles` are allowed. The manager still rejects every action, model, and `$expr`. The byte limit applies to tool input. Persistence and transport may reformat the JSON. Questions, their options, and their answers retain their existing wire format. The field adds no route or database column.
 
 | Pair | What happens |
 | --- | --- |
@@ -584,6 +616,35 @@ column or capability.
 | Any node or runtime, new manager | The manager discards a node-supplied attachment. A new node also strips it from runtime-originated interactions. |
 
 See [Decision questions and their evidence](../assistant/assistant-views.md#decision-questions-and-their-evidence) for the display subset and the boundary between `ask_user` and chat cards.
+
+### `ask_user` question bodies
+
+`questions[].body` and `questions[].body_format` are optional fields on the tool input and interaction. They use
+the existing saved interaction payload. The original `question` remains the answer-map key and the short
+headline on notifications and expired to-dos.
+
+| Pair | What happens |
+| --- | --- |
+| Older client, new manager | The client ignores the additive fields and keeps the ordinary headline and options. A new hub removes one-tap options from the notification. Channel cards and expired to-do notes can show a bounded plain-text excerpt. |
+| Older hub, new manager | A hub that decodes and re-encodes question cards may omit the new fields. Without `question_body_push`, a push for the same still-pending, unexpired question becomes the existing conversation reply reminder with no quick-answer options. This also applies after reconnect and when the hub advertises only `context_view_push`. |
+| New client, older manager or legacy question | With the fields absent, the existing question display and answer flow apply. Callers use the new fields when advertised by the current tool catalog. |
+| Older and newer nodes or runtimes, new manager | Only the manager's `ask_user` accepts previews. New nodes and the manager discard them at runtime and node ingress. |
+
+### UI v15 negotiation
+
+The View schema adds `visible` on sections and components, `label` and `tone` on graph edges, graph `steps`, and
+table `sortable` and `cell_styles`. Existing table rows remain arrays of strings. The UI version still comes from the
+client's `context.ui_version`, with version 1 assumed if omitted.
+
+| Pair | What happens |
+| --- | --- |
+| Client advertising 15, v15 hub | Extension views can carry the new fields after validation. |
+| Client advertising up to 14, v15 hub | The hub removes the new fields during extension fitting. Earlier fallbacks still apply, such as graph rows for clients below 10. |
+| Client advertising 15, hub up to 14 | The hub negotiates to its own supported version. The client can read the previous View shape with all v15 fields absent. |
+| Native stream protocol 1 | The stream input keeps its narrower vocabulary. It rejects section or component `visible`, graph `steps`, and table `sortable` and `cell_styles`. Fitting strips accepted graph edge annotations and converts the graph to rows regardless of the client's UI version. |
+
+An earlier manager may reject a decision attachment with new fields or a graph. Use ordinary question text and options
+as the portable source of the decision. See [UI v15 visibility, graphs, and tables](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables).
 
 ### A live card pinned to the top of its conversation (#23000)
 

@@ -1080,7 +1080,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("host agy (the Antigravity companion) runs only the Antigravity CLI, and runtime %s runs %s; no agent was started", resolved.Runtime, models.KindName(resolved.Runtime))
 		}
 		gated := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
-		if err := s.checkAgentStartInPool(ctx, am.ID, s.models().StartLauncher(ctx, gated), a.Pool); err != nil {
+		if _, err := s.placeStart(ctx, &PlanTask{Machine: am.ID, Cwd: a.Cwd, Launcher: s.models().StartLauncher(ctx, gated), Pool: a.Pool}, placementPreflight); err != nil {
 			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1247,7 +1247,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// its admission slot across the session.start call before creating a to-do or feed card, so a pre-admission
 		// refusal never leaves a failed-start card behind (#21809).
 		final, _ := params["launcher"].(string)
-		release, err := s.admitAgentStartInPool(sctx, am.ID, s.models().StartLauncher(ctx, final), a.Pool)
+		finalCwd, _ := params["cwd"].(string)
+		release, err := s.placeStart(sctx, &PlanTask{Machine: am.ID, Cwd: cmp.Or(finalCwd, a.Cwd), Launcher: s.models().StartLauncher(ctx, final), Pool: a.Pool}, placementReserve)
 		if err != nil {
 			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
@@ -1662,12 +1663,29 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
 	}
 	expires := now.Add(askUserWait)
-	if len(a.ContextView) > 0 || !deadline.At.IsZero() {
+	if len(a.ContextView) > 0 || a.hasPreview || !deadline.At.IsZero() {
 		var m map[string]json.RawMessage
 		if err := json.Unmarshal(args, &m); err != nil {
 			return "", fmt.Errorf("arguments: %v", err)
 		}
-		maps.DeleteFunc(m, func(key string, _ json.RawMessage) bool { return strings.EqualFold(key, "context_view") })
+		maps.DeleteFunc(m, func(key string, _ json.RawMessage) bool {
+			return strings.EqualFold(key, "context_view") || a.hasPreview && strings.EqualFold(key, "questions")
+		})
+		if a.hasPreview {
+			// The display preview lives in ix.Questions. Keep the rest of the arguments, including recommendations.
+			var raw struct {
+				Questions []map[string]json.RawMessage `json:"questions"`
+			}
+			if err := json.Unmarshal(args, &raw); err != nil {
+				return "", fmt.Errorf("arguments: %w", err)
+			}
+			for _, q := range raw.Questions {
+				maps.DeleteFunc(q, func(key string, _ json.RawMessage) bool {
+					return strings.EqualFold(key, "body") || strings.EqualFold(key, "body_format")
+				})
+			}
+			m["questions"], _ = json.Marshal(raw.Questions)
+		}
 		if !deadline.At.IsZero() { // askDeadlineOf recovers the absolute deadline at expiry.
 			m["deadline"], _ = json.Marshal(deadline.At.Format(time.RFC3339Nano))
 			if deadline.At.Before(expires) {
@@ -1690,6 +1708,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	for i, q := range a.Questions {
 		ix.Questions = append(ix.Questions, proto.Question{Question: q.Question, Header: q.Header, MultiSelect: q.MultiSelect, Options: q.Options,
+			Body: q.Body, BodyFormat: q.BodyFormat,
 			Recommend: askRecommend(da, i, q.Options)})
 	}
 	keepAskDecision(&ix, da, deadline)
@@ -2660,6 +2679,8 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 type askUserCall struct {
 	Questions []struct {
 		Question    string                 `json:"question"`
+		Body        string                 `json:"body,omitempty"`
+		BodyFormat  string                 `json:"body_format,omitempty"`
 		Header      string                 `json:"header"`
 		MultiSelect bool                   `json:"multiSelect"`
 		Options     []proto.QuestionOption `json:"options"`
@@ -2669,11 +2690,15 @@ type askUserCall struct {
 	WhyOwner      string               `json:"why_owner"`
 	OwnerAction   string               `json:"owner_action"`
 	ContextView   wire.ContextViewJSON `json:"context_view,omitempty"`
+	hasPreview    bool
 }
 
 // parseAskUserArgs validates question tool calls for the manager and notify judgment evaluation.
 func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da askDeadlineArgs, deadline askDeadline, err error) {
-	if err := json.Unmarshal(args, &a); err != nil || len(a.Questions) == 0 {
+	if err := json.Unmarshal(args, &a); err != nil {
+		return a, da, deadline, fmt.Errorf("ask_user arguments: %w", err)
+	}
+	if len(a.Questions) == 0 {
 		return a, da, deadline, fmt.Errorf("questions are required")
 	}
 	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
@@ -2704,6 +2729,11 @@ func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da as
 	// Answers come back keyed by question text: two questions with the same text would lose one answer.
 	asked := make([]proto.Question, len(a.Questions))
 	for i, q := range a.Questions {
+		if len(q.Body) > proto.QuestionBodyMaxBytes {
+			return a, da, deadline, fmt.Errorf("questions[%d].body: at most %d UTF-8 bytes", i, proto.QuestionBodyMaxBytes)
+		}
+		a.hasPreview = a.hasPreview || q.Body != "" || q.BodyFormat != ""
+		a.Questions[i].BodyFormat = proto.NormalizeQuestionBodyFormat(q.BodyFormat)
 		asked[i].Question = q.Question
 	}
 	if proto.HasDuplicateQuestionText(asked) {
@@ -2715,6 +2745,10 @@ func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da as
 		if _, a.ContextView, err = wire.ParseContextView(a.ContextView); err != nil {
 			return a, da, deadline, fmt.Errorf("context_view: %w", err)
 		}
+	}
+	// The original arguments go to JSONB. Go's decoder replaces malformed UTF-8 and unpaired surrogates.
+	if err := wire.CheckJSONBStringEncoding(args); err != nil {
+		return a, da, deadline, fmt.Errorf("ask_user arguments: %w", err)
 	}
 	return a, da, deadline, nil
 }

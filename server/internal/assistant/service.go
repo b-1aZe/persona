@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
@@ -40,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -117,6 +119,8 @@ type Options struct {
 	// SpeakerTurnsImport enables the debug-only PUT /api/v1/recordings/{id}/speakers/turns route (#17674), matching
 	// manager.json's kb.speaker_turns_import. Read at start only; off by default.
 	SpeakerTurnsImport bool
+	// RelayNow overrides time.Now for relay backoff and drain scheduling (tests; nil uses time.Now).
+	RelayNow func() time.Time
 }
 
 // Service is the assistant. It implements Handler.
@@ -291,11 +295,14 @@ type Service struct {
 	backlogHints   backlogHintBook
 	autopull       autopull.Book // orchestration_autopull.go: opt-in model_led idle direction autopull
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
-	driftCheckNow    func() time.Time
-	driftCheckModel  driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
-	driftChecks      driftCheckBook
-	toneAdaptModel   outboundToneChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
-	toneAdaptLimiter outboundToneLimiter   // non-blocking concurrency cap (maxOutboundToneInFlight) protecting shared inbox.triage
+	driftCheckNow   func() time.Time
+	driftCheckModel driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
+	// digestUrgencyModel is the optional small model used only by the enabled routine digest; nil resolves the usual
+	// inbox.triage / supervision_triage purpose. Tests inject deterministic verdicts and failures.
+	digestUrgencyModel jsonModel
+	driftChecks        driftCheckBook
+	toneAdaptModel     outboundToneChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
+	toneAdaptLimiter   outboundToneLimiter   // non-blocking concurrency cap (maxOutboundToneInFlight) protecting shared inbox.triage
 
 	mux            *http.ServeMux
 	routes         []string
@@ -425,14 +432,13 @@ type Service struct {
 	autoRuns       autoReviewBook         // supervise_autoreview.go
 	sessionReviews sessionReviewBook      // agents_session_review.go
 	reports        reportBook             // reports.go
-	upReports      reportRate             // agent_control.go: report_to_supervisor
-	noteRate       reportRate             // todo_decisions.go: todo_decision_add
 	dispatch       dispatchBook           // dispatch.go: dispatch_start, dispatch_read
 	admission      admissionBook          // admission.go: execution-agent resource and direction gate
 	placementSched placementSchedulerBook // placement_queue.go: pending_placement scheduler leases and fallback loop
 	adoptMu        sync.Mutex             // agent_control.go: one agent_supervise at a time
 	placeBook      placeBook              // places.go
 	accept         acceptBook             // acceptance.go
+	decisionSends  decisionAnswerSendBook // decision_answer_receipt.go
 	pushQuiet      quietSwitch            // push_quiet.go: the hub's low-distraction switch as last read
 	attention      attentionClock         // attention.go: the attention mode as last read, and its end
 	deploy         deployProbe            // deploy_check.go: is the work in the running hub
@@ -440,6 +446,9 @@ type Service struct {
 	prStatusClaims cardLocks              // serializes the application of a to-do's committed PR observations
 	prFeedback     prFeedbackBook         // pr_feedback.go: per-PR feedback cursors and routing serialization
 	parkReplies    parkReplyBook          // park_reply.go: bounded source reads for explicitly bound person replies
+
+	upReports supervisequeue.ReportRate // agent_control.go: report_to_supervisor
+	noteRate  supervisequeue.ReportRate // todo_decisions.go: todo_decision_add
 
 	topicFollowups topicFollowupBook // topic_followup.go: activity in already linked task topics
 
@@ -493,7 +502,7 @@ type Service struct {
 	conversationTopicJSON    conversationTopicJSONModel // nil: the configured knowledge model; tests may supply one
 
 	devs                 Devices // the computers (devices.go); nil: no fleet
-	devicesList          devicesListCache
+	devicesList          *devicelist.Cache[devicesListReply]
 	mcpWaitMu            sync.Mutex
 	mcpWaits             map[string]*mcpWaitReporter // live opted-in mcp.call requests, by their validated call id
 	agentArchives        agentArchiveBook
@@ -578,8 +587,9 @@ func New(o Options) *Service {
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
-		devicesList: devicesListCache{ttl: devicesListTTL, now: time.Now}}
+		devicesList: devicelist.New[devicesListReply](time.Now)}
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
+	s.relays.now = o.RelayNow
 	if o.SpeakerTurnsImport {
 		s.speakerTurnsImport.Store(true)
 	} else if b, ok := o.Hub.(*BusHub); ok && b.speakerTurnsImport {
@@ -600,6 +610,7 @@ func New(o Options) *Service {
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
 	}
+	s.prefs.mcpLanguage = s.toolLanguage(context.Background())
 	s.commandGate = commandgate.New(commandGateHost{s})
 	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).

@@ -97,9 +97,17 @@ func (d *Devices) shareCatalog(w http.ResponseWriter, r *http.Request) error {
 				Messages:         []struct{}{},
 			}
 			if reason == "ownership_unbound" {
-				if a, ok := d.canClaimSession(r.Context(), r.PathValue("mid"), r.PathValue("sid")); ok {
-					denied.CanClaim = true
-					shareReport(w, a)
+				if a, claimKind, ok := d.canClaimSession(r.Context(), r.PathValue("mid"), r.PathValue("sid")); ok {
+					if capErr := d.checkShareNodeCapability(r.PathValue("mid"), r.PathValue("sid")); capErr != nil {
+						var cf shareFault
+						if errors.As(capErr, &cf) {
+							denied.Reason = cf.code
+						}
+					} else {
+						denied.CanClaim = true
+						denied.ClaimKind = claimKind
+						shareReport(w, a)
+					}
 				}
 			}
 			return shareEncode(w, denied)
@@ -1029,17 +1037,34 @@ func (d *Devices) shareAttribute(w http.ResponseWriter, r *http.Request) error {
 }
 
 type adminInventorySession struct {
-	MachineID     string     `json:"machine_id"`
-	SessionID     string     `json:"session_id"`
-	Title         string     `json:"title"`
-	Agent         string     `json:"agent,omitempty"`
-	AgentLabel    string     `json:"agent_label,omitempty"`
-	Status        string     `json:"status,omitempty"`
-	Cwd           string     `json:"cwd,omitempty"`
-	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
-	OwnerSubject  *string    `json:"owner_subject"`
-	OwnerRevision int64      `json:"owner_revision"`
-	AttributedAt  *time.Time `json:"attributed_at,omitempty"`
+	MachineID               string     `json:"machine_id"`
+	SessionID               string     `json:"session_id"`
+	Title                   string     `json:"title"`
+	Agent                   string     `json:"agent,omitempty"`
+	AgentLabel              string     `json:"agent_label,omitempty"`
+	Status                  string     `json:"status,omitempty"`
+	Cwd                     string     `json:"cwd,omitempty"`
+	UpdatedAt               *time.Time `json:"updated_at,omitempty"`
+	OwnerSubject            *string    `json:"owner_subject"`
+	OwnerRevision           int64      `json:"owner_revision"`
+	AttributedAt            *time.Time `json:"attributed_at,omitempty"`
+	AttributionActorKind    string     `json:"attribution_actor_kind,omitempty"`
+	AttributionCredentialID string     `json:"attribution_credential_id,omitempty"`
+	ClaimCandidateSubject   string     `json:"claim_candidate_subject,omitempty"`
+	ClaimRecordedAt         string     `json:"claim_recorded_at,omitempty"`
+}
+
+type adminInventoryAttributionAudit struct {
+	AuditID         string    `json:"audit_id"`
+	MachineID       string    `json:"machine_id"`
+	SessionID       string    `json:"session_id"`
+	SessionTitle    string    `json:"session_title,omitempty"`
+	OwnerSubject    string    `json:"owner_subject"`
+	ActorKind       string    `json:"actor_kind"`
+	CredentialID    string    `json:"credential_id,omitempty"`
+	BindingRevision int64     `json:"binding_revision,omitempty"`
+	Reason          string    `json:"reason"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type adminInventoryShare struct {
@@ -1061,9 +1086,11 @@ type adminInventoryShare struct {
 }
 
 type adminSharingInventoryResponse struct {
-	Ownerships []adminInventorySession `json:"ownerships"`
-	Sessions   []adminInventorySession `json:"sessions,omitempty"`
-	Shares     []adminInventoryShare   `json:"shares,omitempty"`
+	Ownerships        []adminInventorySession          `json:"ownerships"`
+	Candidates        []adminInventorySession          `json:"candidates,omitempty"`
+	Sessions          []adminInventorySession          `json:"sessions,omitempty"`
+	Shares            []adminInventoryShare            `json:"shares,omitempty"`
+	AttributionAudits []adminInventoryAttributionAudit `json:"attribution_audits,omitempty"`
 }
 
 func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) error {
@@ -1075,9 +1102,14 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
+	candidates, err := d.shareDB().AdminSessionClaimCandidates(r.Context(), c.Issuer, machineFilter)
+	if err != nil {
+		return err
+	}
 
 	sessionKey := func(mid, sid string) string { return mid + "\x00" + sid }
 	ownerByKey := make(map[string]db.AdminSessionOwnership, len(ownerships))
+	candByKey := make(map[string]db.SessionShareClaimCandidate, len(candidates))
 	machinesToRead := map[string]struct{}{}
 	if machineFilter != "" {
 		machinesToRead[machineFilter] = struct{}{}
@@ -1086,6 +1118,16 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 		ownerByKey[sessionKey(o.Machine, o.SessionID)] = o
 		if machineFilter == "" {
 			machinesToRead[o.Machine] = struct{}{}
+		}
+	}
+	for _, cand := range candidates {
+		key := sessionKey(cand.Machine, cand.SessionID)
+		if _, owned := ownerByKey[key]; owned {
+			continue
+		}
+		candByKey[key] = cand
+		if machineFilter == "" {
+			machinesToRead[cand.Machine] = struct{}{}
 		}
 	}
 
@@ -1111,11 +1153,13 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 		sub := o.Subject
 		attrAt := o.AttributedAt
 		row := adminInventorySession{
-			MachineID:     o.Machine,
-			SessionID:     o.SessionID,
-			OwnerSubject:  &sub,
-			OwnerRevision: o.Revision,
-			AttributedAt:  &attrAt,
+			MachineID:               o.Machine,
+			SessionID:               o.SessionID,
+			OwnerSubject:            &sub,
+			OwnerRevision:           o.Revision,
+			AttributedAt:            &attrAt,
+			AttributionActorKind:    o.AttributionActorKind,
+			AttributionCredentialID: o.AttributionCredentialID,
 		}
 		if live, ok := liveByKey[sessionKey(o.Machine, o.SessionID)]; ok {
 			row.Title = live.Title
@@ -1129,6 +1173,32 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 			}
 		}
 		out.Ownerships = append(out.Ownerships, row)
+	}
+	if len(candByKey) > 0 {
+		out.Candidates = make([]adminInventorySession, 0, len(candByKey))
+		for _, cand := range candidates {
+			if _, keep := candByKey[sessionKey(cand.Machine, cand.SessionID)]; !keep {
+				continue
+			}
+			row := adminInventorySession{
+				MachineID:             cand.Machine,
+				SessionID:             cand.SessionID,
+				ClaimCandidateSubject: cand.CandidateSubject,
+				ClaimRecordedAt:       cand.RecordedAt.UTC().Format(time.RFC3339),
+			}
+			if live, ok := liveByKey[sessionKey(cand.Machine, cand.SessionID)]; ok {
+				row.Title = live.Title
+				row.Agent = live.Agent
+				row.AgentLabel = live.AgentLabel
+				row.Status = live.Status
+				row.Cwd = live.Cwd
+				if !live.UpdatedAt.IsZero() {
+					u := live.UpdatedAt
+					row.UpdatedAt = &u
+				}
+			}
+			out.Candidates = append(out.Candidates, row)
+		}
 	}
 
 	if machineFilter != "" {
@@ -1156,6 +1226,11 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 				row.OwnerSubject = &sub
 				row.OwnerRevision = o.Revision
 				row.AttributedAt = &attrAt
+				row.AttributionActorKind = o.AttributionActorKind
+				row.AttributionCredentialID = o.AttributionCredentialID
+			} else if cand, ok := candByKey[sessionKey(machineFilter, s.SessionID)]; ok {
+				row.ClaimCandidateSubject = cand.CandidateSubject
+				row.ClaimRecordedAt = cand.RecordedAt.UTC().Format(time.RFC3339)
 			}
 			out.Sessions = append(out.Sessions, row)
 		}
@@ -1220,6 +1295,32 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 				ShowTools:         h.Meta.Tools,
 				CreatedAt:         h.Meta.Created,
 				ExpiresAt:         h.Meta.Expires,
+			})
+		}
+
+		audits, err := d.shareDB().AdminSessionAttributionAudits(r.Context(), c.Issuer, machineFilter)
+		if err != nil {
+			return err
+		}
+		out.AttributionAudits = make([]adminInventoryAttributionAudit, 0, len(audits))
+		for _, a := range audits {
+			title := ""
+			if live, ok := liveByKey[sessionKey(a.Machine, a.SessionID)]; ok {
+				title = live.Title
+			} else if live, ok := d.Session(a.Machine, a.SessionID); ok {
+				title = live.Title
+			}
+			out.AttributionAudits = append(out.AttributionAudits, adminInventoryAttributionAudit{
+				AuditID:         a.AuditID,
+				MachineID:       a.Machine,
+				SessionID:       a.SessionID,
+				SessionTitle:    title,
+				OwnerSubject:    a.Subject,
+				ActorKind:       a.ActorKind,
+				CredentialID:    a.CredentialID,
+				BindingRevision: a.BindingRevision,
+				Reason:          a.Reason,
+				CreatedAt:       a.CreatedAt,
 			})
 		}
 	}

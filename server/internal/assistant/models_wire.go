@@ -138,7 +138,10 @@ func (h modelsHost) PlacementHit(ctx context.Context, machine string, key string
 
 func (h modelsHost) PlacementReason(ctx context.Context, key string) { h.s.placementReason(ctx, key) }
 func (h modelsHost) ProfileChanged(p0 context.Context)               { h.s.ProfileChanged(p0) }
-func (h modelsHost) SameMachine(a string, b string) bool             { return h.s.sameMachine(a, b) }
+func (h modelsHost) ModelPickChanged(ctx context.Context, sid string) {
+	h.s.resumeSetupRelays(ctx, "", sid, true)
+}
+func (h modelsHost) SameMachine(a string, b string) bool { return h.s.sameMachine(a, b) }
 
 func (h modelsHost) SavedEffectiveLauncher(ctx context.Context) (string, bool) {
 	return h.s.savedEffectiveLauncher(ctx)
@@ -210,6 +213,5 @@ func (h modelsHost) WithRequestDevices(ctx context.Context, devs ...Device) cont
 }
 
 func (h modelsHost) InRequestDeviceMemo(ctx context.Context) bool {
-	_, ok := ctx.Value(requestDeviceMemoKey{}).(*requestDeviceMemo)
-	return ok
+	return requestDevicesMemo(ctx) != nil
 }

@@ -1,5 +1,22 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## agy keeps its own working files under the data directory it was started on (#24923)
+
+An Inbox conversation on Antigravity ended with no suggestion whenever a tool returned a lot: the model was refused
+its own tool output. Measured with agy 1.5.25 over `agy acp`: an output past the inline limit is written to
+`<data directory>/brain/<conversation>/.system_generated/steps/<N>/output.txt`, and the notice the model gets names
+that file as a `file://` URI built from the directory agy was started on, links not resolved. An Inbox worker is
+started on `<agy data>/persona-inbox-policy/inbox-<id>/gemini/antigravity-cli`, whose `brain` is a link to the real
+one, so the path sits inside the folder Persona closes. The model passes it to `read_file` as written; agy then asks
+for permission with the written path in `rawInput.Path` and the resolved one in `locations` and the title. A directory
+listed in the settings' `permissions.deny` did not make agy refuse a file under it: agy asked, and only its built-in
+rule for its own `settings.json` refused without asking. So the companion's answer and the node's hard deny are what
+close that folder, and the exception belongs there: a read or an in-file search of the asking conversation's own
+`steps`, where the written path is under an `inbox-*` folder and every resolved form is inside the real
+`brain/<conversation>/.system_generated/steps` (`inboxOwnSteps` in `integrations/antigravity/lib/inbox-policy.js`
+and in `server/internal/node/inbox_policy.go`). Before closing a directory a runtime is started on, find what the
+runtime itself writes there and tells the model to read, with the real binary; a fake that never spills cannot show it.
+
 ## Claude Code's verbose setting turns `-p --output-format json` into an array (#24079)
 
 With `verbose` on, in the user's `settings.json` or in the global `~/.claude.json`, `claude -p --output-format json`
@@ -1279,7 +1296,13 @@ only stands for a folder that folder's space (`server/internal/node/folderspace.
 a folder needs nothing more, and should not invent another path-keyed id. Compare folders by their physical paths: the
 same folder reaches the list as written by a runtime and resolved by herdr or a desktop app, and a home directory on
 Linux is often a link to another volume. A joined space holds several `space_kind`s, and a client may name its host by
-any of its sessions' kinds, so a space action takes a kind that is no host's to mean the workspace's host.
+any of its sessions' kinds, so a space action takes a kind that is no host's to mean the workspace's host. A start's
+`host` gets no such reading: `agy` means the Antigravity companion (#13447), so a client must name a space's host itself.
+iOS took the first session's kind, and a new tab in a herdr workspace whose first Agent was an agy conversation on the
+companion went to the companion: Claude Code was refused there and agy did not open in herdr (#24961). A client names a
+space's kind by the first of its sessions' kinds that is an engine's, else the kind it was (`NodeMenu.kind(of:)`), and its
+host by that engine, else a pane's host (`NodeMenu.host(of:)`). Close Space… takes the kind from all the workspace's live
+Agents, those pinned apart too: the hub keeps open a workspace sent with any kind but `herdr`.
 
 ## The session list runs every second: per-row lookups add up (2026-11-09, #2538)
 
@@ -1848,6 +1871,10 @@ fails on that screen only when it stays up for `agyWelcomeGrace`. The zero-cost 
 `not_logged_in`, which no recheck cleared: off macOS it took a missing `antigravity-oauth-token` as signed out, but on
 Linux and Windows agy keeps an ordinary sign-in in the system keyring and writes no file. A missing file is unknown
 there and the real probe decides. Treat a state read once, or a file a CLI may not use, as unknown, not as the answer.
+
+A persistent color picker is also distinct from sign-in. On a Hub start the node can confirm a recognized
+highlighted color once. Registration and input readiness share that receipt so a second poll cannot advance a
+later setup decision. A signed-out prompt still requires the owner (#25059).
 
 ## Codex speed has separate native metadata (#3865)
 
@@ -2458,6 +2485,25 @@ Always check `codexHomeStatus` / `codexHomeReadable` (or a bounded `probe` when 
 the thread registry) and read cached App thread rows (`cachedCodexAppThreads`) inside list passes instead of
 re-opening discovered homes on the caller goroutine.
 
+Read published `session_index.jsonl` title snapshots during list decoration. Give title reloads their own lock and
+bounded warm-up slots so a slow title index cannot hold the rollout lock or prevent home verification.
+
+When the bounded wait ends while a home index scan is still running, a list pass can reuse a completed rollout
+snapshot if the previous scan verified the home and the current scan is within the rollout grace period. Pin the
+snapshot for the pass so an expired rollout cache cannot trigger another scan. First scans, failed or absent home
+results, and probes still follow the bounded availability check.
+
+When a list encounters a busy rollout cache outside a published refresh, it can pin the atomically published
+snapshot for a previously verified home with no active probe. The recorded hold time and any running home scan
+must be within the same grace period. When the mutex is held without a holder record, the hold time counts as
+zero. The pass uses cached titles and App data and defers rollout discovery on a miss.
+
+When a list pass marks a home unavailable, the node logs
+`codex home unavailable home="…" reason=… snapshot_rows=… scan_ms=… probe_ms=… refresh_ms=… suppressed=… holder=… held_ms=…`
+at most once per minute per home, with the last completed rollout count, elapsed milliseconds for active work, and the
+number of reports suppressed since the previous line. The last two fields capture the rollout lock's call site and
+elapsed hold time when contention was observed. Without an observed holder they read `holder=- held_ms=0`.
+
 ## A zero-token quota command that names no account must not replace a named reading
 
 `agy usage --json` (agy 1.5.22+) reads Antigravity quota without a language server or a model request, but it
@@ -2499,3 +2545,24 @@ A background command's shell under `claude` carries no task id on its command li
 - A Monitor's shell has a pipe on both fd 1 and fd 2: Claude Code reads both streams itself. Nothing on it names its task, so while one runs, no background command in that session is judged by its shell (the node cannot rule out that the pipe shell is one).
 - Grouping hid dead commands: the earlier rule only fired when no shell of the session was left, so one command that died before a restart stayed "running" among those started after it, and the bar timed it from its start.
 - A command started before the session's `claude` process can never be reported: a new process (`claude --resume`, a restart) does not take over the old one's background work. The process start comes from the same `ps` look (`etime`), not from `sessions/<pid>.json`. With two live `claude` claiming one session, nothing says which ran what.
+
+## Every conversation in a runner: what the direct path used to hide (#23868)
+
+Removing the switch that let a node start Claude and Codex as its own children (E1 of the session host plan) put every
+conversation in a runner, and four assumptions of the direct path broke at once:
+
+- **A runner's systemd scope is per launch, not per conversation.** `systemd-run --user --scope --unit=<name>` refuses a
+  name that is still loaded: the previous runner of the same conversation leaving its scope, or a scope left failed by a
+  forced stop. The new runner then exits before its bootstrap handshake, which the node only saw as `accept …
+  sock.boot: use of closed network connection`. `osproc.RunnerCommand` names each launch's scope with a random suffix
+  and passes `--collect`, and `noderunner.Prepare` says the runner exited, and how, instead of only that Accept failed.
+- **A hosted child starts the way a node starts its own.** The runner used `HiddenGroupAttr` (a group, no session), so
+  a Codex app-server stayed in the runner's session; `osproc.HostedChildAttr` gives it a session of its own on Unix and
+  keeps the windowless console on Windows.
+- **A cache proxy trip is an event, not a field.** In a runner the proxy trips in another process: the node knows it once
+  the trip event is read. The runner sends a trip before any output it read after it, so the failed turn's error result
+  reaches the node after the trip and the result reader recycles the CLI; tests wait for the node to learn the trip.
+- **A test node's data directory is the default layout.** A runner needs `--data-dir`, and a temporary directory elsewhere
+  makes every fixture a custom data directory (assistant directories move with it). `testNode` is a node after
+  `identity.PrepareHome` (`<home>/.persona` made); tests that lay out the state directory themselves start from
+  `testNodeBeforePrepareHome`, and a restarted test node keeps the first one's home and data directory.

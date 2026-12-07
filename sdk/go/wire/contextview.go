@@ -18,7 +18,7 @@ const ContextViewMost = 32 << 10
 
 var errContextViewActions = errors.New("actions: put choices and inputs in the question, outside context_view")
 
-// ContextViewJSON is a manager-validated, read-only UI v14 View attached as evidence to an Assistant question.
+// ContextViewJSON is a manager-validated, read-only View attached as evidence to an Assistant question.
 type ContextViewJSON json.RawMessage
 
 // MarshalJSON writes the JSON as it is (null when empty).
@@ -29,7 +29,7 @@ func (v *ContextViewJSON) UnmarshalJSON(data []byte) error {
 	return (*json.RawMessage)(v).UnmarshalJSON(data)
 }
 
-// ParseContextView validates a read-only UI v14 View and returns its trimmed JSON for delivery and persistence.
+// ParseContextView validates a read-only View and returns its trimmed JSON for delivery and persistence.
 func ParseContextView(raw []byte) (*View, ContextViewJSON, error) {
 	if len(raw) > ContextViewMost {
 		return nil, nil, fmt.Errorf("view: at most %d bytes", ContextViewMost)
@@ -77,7 +77,8 @@ func CheckContextView(v *View) error {
 			case ComponentText, ComponentMetric, ComponentProgress, ComponentRow, ComponentChart,
 				ComponentStatGrid, ComponentMarkdown, ComponentTable, ComponentEmpty, ComponentLoading,
 				ComponentHeader, ComponentBreadcrumb, ComponentCode, ComponentImage, ComponentGrid,
-				ComponentCarousel, ComponentCellStrip, ComponentMatrixGrid, ComponentDiagram, ComponentFormula:
+				ComponentCarousel, ComponentGraph, ComponentCellStrip, ComponentMatrixGrid, ComponentDiagram,
+				ComponentFormula:
 			default:
 				return fmt.Errorf("sections[%d].items[%d]: %q is unavailable in context_view; use a display component", i, j, item.Type)
 			}
@@ -94,18 +95,19 @@ func CheckContextView(v *View) error {
 // Both the original JSON and the decoded View must describe one static view. Reject ambiguous keys before the
 // original bytes reach clients whose JSON decoders may match field names differently from Go.
 func checkContextViewJSON(raw []byte) error {
-	if err := checkContextViewEncoding(raw); err != nil {
-		return err
+	if err := CheckJSONBStringEncoding(raw); err != nil {
+		return fmt.Errorf("view: %w", err)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	return checkContextViewValue(decoder, true)
 }
 
-// On syntactically valid JSON, enforce PostgreSQL JSONB's UTF-8, paired surrogate, and no-NUL rules.
-func checkContextViewEncoding(raw []byte) error {
+// CheckJSONBStringEncoding enforces PostgreSQL JSONB's UTF-8, paired surrogate, and no-NUL rules.
+// The caller must first verify that raw is syntactically valid JSON.
+func CheckJSONBStringEncoding(raw []byte) error {
 	if !utf8.Valid(raw) {
-		return errors.New("view: use valid UTF-8 text")
+		return errors.New("use valid UTF-8 text")
 	}
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '\\' {
@@ -119,16 +121,16 @@ func checkContextViewEncoding(raw []byte) error {
 		i += 4
 		switch {
 		case unit == 0:
-			return errors.New("view: remove NUL characters")
+			return errors.New("remove NUL characters")
 		case unit >= 0xDC00 && unit <= 0xDFFF:
-			return errors.New("view: use paired UTF-16 escapes")
+			return errors.New("use paired UTF-16 escapes")
 		case unit >= 0xD800 && unit <= 0xDBFF:
 			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
-				return errors.New("view: use paired UTF-16 escapes")
+				return errors.New("use paired UTF-16 escapes")
 			}
 			next, _ := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
 			if next < 0xDC00 || next > 0xDFFF {
-				return errors.New("view: use paired UTF-16 escapes")
+				return errors.New("use paired UTF-16 escapes")
 			}
 			i += 6
 		}
@@ -163,6 +165,9 @@ func checkContextViewValue(decoder *json.Decoder, root bool) error {
 			}
 			if folded == "$EXPR" {
 				return errors.New("$expr: use literal display values in context_view")
+			}
+			if folded == "MODEL" {
+				return errors.New("model: use literal display values in context_view")
 			}
 			if root && folded == "TYPE" {
 				return errors.New("view: put components in sections[].items in context_view")

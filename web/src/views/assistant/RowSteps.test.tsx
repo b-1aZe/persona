@@ -8,6 +8,7 @@ import jaLocale from "../../i18n/locales/ja/assistant-tasks.json";
 import zhHansLocale from "../../i18n/locales/zh-Hans/assistant-tasks.json";
 import { assistantEntries, type AssistantEntries } from "../../lib/assistant-entries";
 import * as handoff from "../../lib/handoff";
+import { trayTaskRoots } from "../../lib/parked-task-roots";
 import { putTodo, refreshTodos, reset, upsertSession } from "../../lib/store";
 import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
@@ -48,7 +49,7 @@ function taskRow(todo: Todo, status: "working" | "waiting" | "not_started" = "wo
 }
 
 function trayEntries(running: AssistantEntries["running"], shelved: AssistantEntries["shelved"] = []): AssistantEntries {
-  return { needsYou: [], verify: [], running, runningCount: running.length, shelved, parked: [], review: [], finished: [] };
+  return { needsYou: [], verify: [], running, runningRoots: trayTaskRoots([...running, ...shelved]), runningCount: running.length, shelved, parked: [], review: [], finished: [] };
 }
 
 async function serveTodos(todos: Todo[]) {
@@ -109,7 +110,7 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
 
   const row = (id: string) => host.querySelector<HTMLButtonElement>(`[data-task-slot='task:${id}']`);
 
-  it("says the count once, on the line, keeps the Agent's words for the opened row and folds personal to-dos", async () => {
+  it("summarizes the group's subtask count once and shows live child progress when opened", async () => {
     const at = new Date().toISOString();
     const parent = makeTodo({ id: "parent", title: "Plan a trip", created_at: at, updated_at: at });
     const completed = makeTodo({ id: "completed", title: "Pick dates", part_of: parent.id, done_at: at, created_at: at, updated_at: at });
@@ -133,16 +134,13 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(times(row("parent")?.textContent, parentLabel)).toBe(1);
     expect(row("parent")?.textContent).toContain(t("assistant-tasks.overview_active_step", { title: child.title }));
 
-    // the child's Agent's own words leave its folded line, which says only its step; opened, they are its original
-    const childLabel = t("assistant-tasks.progress_steps", { value: 1, total: 6 });
-    expect(meter("child")?.getAttribute("aria-valuetext")).toBe(childLabel);
-    expect(times(row("child")?.textContent, childLabel)).toBe(1);
-    expect(row("child")?.textContent).not.toContain("Check rail schedules");
-    expect(row("child")?.getAttribute("aria-expanded")).toBe("false");
-    act(() => row("child")!.click());
-    expect(row("child")?.getAttribute("aria-expanded")).toBe("true");
-    const original = host.querySelector("[data-row-steps=child] [data-row-original]");
-    expect(original?.textContent).toBe(`${t("ui-disclosure.raw")}Check rail schedules`);
+    expect(row("child")).toBeNull();
+    expect(host.querySelector("[data-overview-step=child]")).toBeNull();
+    act(() => row("parent")!.click());
+    expect(row("parent")?.getAttribute("aria-expanded")).toBe("true");
+    const step = host.querySelector("[data-row-steps=parent] [data-overview-step=child]");
+    expect(step?.textContent).toContain("Check rail schedules");
+    expect(step?.textContent).toContain(t("lib-state-labels.working"));
 
     const footer = () => host.querySelector<HTMLButtonElement>("[data-running-not-started] button")!;
     expect(row("personal")).toBeNull();
@@ -151,9 +149,10 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     act(() => footer().click());
     expect(row("personal")?.textContent).toContain(personal.title);
 
-    // a report that leads with its step keeps its own count: still said once
+    // A parent's own report still appears alongside the count of subtasks.
     await act(async () => putTodo({ ...parent, supervision: { supervisor: "main", progress: { kind: "progress", step: 2, steps: 4, text: "Reviewing options" } } }));
-    expect(meter("parent")?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_steps", { value: 2, total: 4 }));
+    expect(meter("parent")?.getAttribute("aria-valuetext")).toBe(parentLabel);
+    expect(times(row("parent")?.textContent, parentLabel)).toBe(1);
     expect(row("parent")?.textContent).toContain(t("assistant-tasks.report_step_of", { step: 2, steps: 4, text: "Reviewing options" }));
     expect(times(row("parent")?.textContent, t("assistant-tasks.progress_steps", { value: 2, total: 4 }))).toBe(1);
   });
@@ -196,7 +195,7 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(close).toHaveBeenCalledTimes(1);
   });
 
-  it("opens a row in place onto its subtasks, with Open task and the Agents", async () => {
+  it("opens a row in place onto its subtasks, with a single Open task entry and no duplicate Agent buttons", async () => {
     const openAgentSpy = vi.spyOn(handoff, "openAgent").mockImplementation(() => {});
     const openTaskSpy = vi.spyOn(handoff, "openTask").mockImplementation(() => {});
 
@@ -246,16 +245,12 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     ]);
     expect(steps.querySelector("[data-overview-step=step-2] [data-overview-step-status]")?.textContent).toBe("Adding the steps");
 
-    act(() => steps.querySelector<HTMLButtonElement>("[data-overview-open-agent='m1/s-work']")!.click());
-    expect(openAgentSpy).toHaveBeenCalledWith("m1", "s-work");
-    act(() => steps.querySelector<HTMLButtonElement>("[data-overview-open-agent='m1/s-done']")!.click());
-    expect(openAgentSpy).toHaveBeenCalledWith("m1", "s-done");
+    expect(steps.querySelector("[data-overview-open-agent]")).toBeNull();
+    expect(steps.querySelector("[data-row-open-agent]")).toBeNull();
     act(() => steps.querySelector<HTMLButtonElement>("[data-overview-step-task=step-2]")!.click());
-    expect(openTaskSpy).toHaveBeenCalledWith("step-2");
+    expect(openTaskSpy).toHaveBeenCalledWith("step-2", undefined);
     act(() => steps.querySelector<HTMLButtonElement>("[data-row-open-task=goal-1]")!.click());
     expect(openTaskSpy).toHaveBeenCalledWith("goal-1");
-    act(() => steps.querySelector<HTMLButtonElement>("[data-row-open-agent='m1/s-lead']")!.click());
-    expect(openAgentSpy).toHaveBeenCalledWith("m1", "s-lead");
 
     act(() => goal.click());
     expect(goal.getAttribute("aria-expanded")).toBe("false");
@@ -274,7 +269,6 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
   });
 
   it("opens a task without subtasks onto its Agent's checklist, and a checklist-less one onto the Agent's words", async () => {
-    const openAgentSpy = vi.spyOn(handoff, "openAgent").mockImplementation(() => {});
     const openTaskSpy = vi.spyOn(handoff, "openTask").mockImplementation(() => {});
 
     const parentGoal = makeTodo({
@@ -357,10 +351,9 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(rendered[2].querySelector("[data-overview-plan-step-badge='skipped']")?.textContent).toBe(t("assistant-tasks.overview_plan_status_skipped"));
     expect(rendered[3].querySelector("[data-overview-plan-step-badge='failed']")?.textContent).toBe(t("assistant-tasks.overview_plan_status_failed"));
     expect(planSteps.querySelector("[data-row-original]")).toBeNull();
+    expect(planSteps.querySelector("[data-row-open-agent]")).toBeNull();
     act(() => planSteps.querySelector<HTMLButtonElement>("[data-row-open-task='solo-plan-items']")!.click());
     expect(openTaskSpy).toHaveBeenCalledWith("solo-plan-items");
-    act(() => planSteps.querySelector<HTMLButtonElement>("[data-row-open-agent='m1/s-solo-items']")!.click());
-    expect(openAgentSpy).toHaveBeenCalledWith("m1", "s-solo-items");
     act(() => solo.click());
     expect(solo.getAttribute("aria-expanded")).toBe("false");
 
@@ -376,6 +369,41 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(openTaskSpy).toHaveBeenCalledWith("solo-legacy-node");
   });
 
+  // #24549: the hub works the Agent's step into the owner's language (activity_summary) and sends the words it quotes
+  // apart (activity_original). An older hub sends neither.
+  it("says the step count with the hub's summary, and keeps the Agent's words for the opened row", async () => {
+    const at = new Date().toISOString();
+    const withSummary = makeTodo({ id: "summarised", title: "跑四个模型的对比评测", created_at: at, updated_at: at,
+      agents: [{ machine_id: "m1", session_id: "s-sum", linked_at: at }] });
+    const older = makeTodo({ id: "older-hub", title: "更新帮助文档", created_at: at, updated_at: at,
+      agents: [{ machine_id: "m1", session_id: "s-old", linked_at: at }] });
+    await serveTodos([withSummary, older]);
+    upsertSession(makeSession({ machine_id: "m1", session_id: "s-sum", updated_at: at,
+      activity: "在跑 Send the results to the group chat",
+      activity_summary: "Running a command",
+      activity_original: "Send the results to the group chat",
+      plan: { done: 2, total: 5, current: "Send the results to the group chat" } }));
+    // an older hub: no summary, no original, the Agent's own words still on the session
+    upsertSession(makeSession({ machine_id: "m1", session_id: "s-old", updated_at: at,
+      activity: "在整理 Update the help docs", plan: { done: 3, total: 4, current: "Update the help docs" } }));
+    await renderRunningTray(trayEntries([taskRow(withSummary), taskRow(older)]));
+
+    // the line: the count, then the hub's line; the Agent's own words are not on it
+    const summarised = row("summarised")!;
+    expect(summarised.textContent).toContain(`${t("assistant-tasks.progress_steps", { value: 2, total: 5 })} · Running a command`);
+    expect(summarised.textContent).not.toContain("Send the results to the group chat");
+    act(() => summarised.click());
+    expect(host.querySelector("[data-row-steps=summarised] [data-row-original]")?.textContent)
+      .toBe(`${t("ui-disclosure.raw")}Send the results to the group chat`);
+
+    // an older hub: the count alone on the line, the Agent's words still the opened row's original
+    const old = row("older-hub")!;
+    expect(old.textContent).toContain(t("assistant-tasks.progress_steps", { value: 3, total: 4 }));
+    expect(old.textContent).not.toContain("Update the help docs");
+    act(() => old.click());
+    expect(host.querySelector("[data-row-steps=older-hub] [data-row-original]")?.textContent).toContain("Update the help docs");
+  });
+
   it("keeps every word it uses in en, ja and zh-Hans", () => {
     const requiredKeys = [
       "all_tasks",
@@ -385,8 +413,6 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
       "overview_active_step",
       "overview_waiting_after",
       "overview_waiting_after_more",
-      "overview_open_agent",
-      "overview_open_agent_label",
       "overview_open_task_label",
       "overview_queued_group",
       "overview_plan_status_done",
@@ -444,5 +470,29 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     const queuedLabel = t("lib-state-labels.queued");
     expect(queued.querySelector("[data-task-status='queued']")?.textContent).toBe(queuedLabel);
     expect(times(queued.textContent, queuedLabel)).toBe(1);
+  });
+
+  it("opens a queued parent onto its folded not started and inactive children", async () => {
+    const now = Date.now();
+    const at = new Date(now).toISOString();
+    const stale = new Date(now - 72 * 3_600_000).toISOString();
+    const parent = makeTodo({ id: "queued-parent", title: "Publish the guide", created_at: at, updated_at: at,
+      view: { phase: "waiting", section: "waiting", reason: "queued", rank: 0 } });
+    const child = makeTodo({ id: "unstarted-child", title: "Send the announcement", part_of: parent.id, created_at: at, updated_at: at });
+    const inactive = makeTodo({ id: "inactive-child", title: "Update the archive", part_of: parent.id, created_at: stale, updated_at: stale });
+    await serveTodos([parent, child, inactive]);
+    await renderRunningTray(trayEntries([taskRow(parent, "not_started"), taskRow(child, "not_started")],
+      [{ ...taskRow(inactive, "not_started"), countsOpen: false }]));
+
+    expect(host.querySelector("[data-running-not-started]")).toBeNull();
+    expect(host.querySelector("[data-progress-shelved]")).toBeNull();
+    const queued = row(parent.id)!;
+    expect(queued.getAttribute("aria-expanded")).toBe("false");
+    expect(queued.querySelector("[data-task-status=queued]")?.textContent).toBe(t("lib-state-labels.queued"));
+    expect(queued.textContent).toContain(taskMeterLabel("children", 0, 2));
+    act(() => queued.click());
+    expect(queued.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector("[data-overview-step=unstarted-child]")?.textContent).toContain(t("lib-state-labels.not_started"));
+    expect(host.querySelector("[data-overview-step=inactive-child]")?.textContent).toContain(t("todos.section_shelved"));
   });
 });

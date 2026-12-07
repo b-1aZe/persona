@@ -1,6 +1,7 @@
 import { EvidenceLinks } from "../assistant/EvidenceLink";
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import { cardOffer, offersHandBack } from "../../lib/card-actions";
 import { api, ApiError, enc } from "../../lib/api";
 import { answerCard, interruptCardAnswer, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
@@ -21,7 +22,7 @@ import { isSessionReview } from "../../lib/types";
 import type { Interaction } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
-import { answerBlock } from "../../lib/format";
+import { answerBlock, safeWebURL } from "../../lib/format";
 import { modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
 import { interactionAsk } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -34,6 +35,8 @@ import { isSide } from "../../lib/side-fold";
 import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
+import { DisclosureButton } from "../../ui/Disclosure";
+import remarkGfm from "../../ui/remark-gfm-parse";
 import type { MenuItem } from "../../ui/menu-model";
 import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, showsAnswered } from "./dock";
 import { useCardCut, useFitsAboveRow } from "./card-cut";
@@ -51,6 +54,7 @@ import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
 import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
 import { useComposition } from "../../lib/ime";
+import { ContextView } from "../../ui/ContextView";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { reportBoundary } from "../../lib/error-hook";
 import { isChunkError } from "../PageBoundary";
@@ -289,7 +293,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                 {source && <p data-card-source title={source} className="mb-1 truncate pl-3.5 text-label text-ink-3">{source}</p>}
                 <div ref={head} className="flex items-center gap-2 text-[14px] font-medium leading-snug text-ink">
                   <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", dotClass)} />
-                  <span className="min-w-0">{titleContent ?? title}</span>
+                  <span className="min-w-0 whitespace-pre-wrap break-words">{titleContent ?? title}</span>
                   {marks}
                 </div>
                 {subtitle && (
@@ -325,7 +329,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                     </div>
                   )}
                 </div>
-                <div ref={head} className="text-card-title leading-snug font-semibold text-ink">{titleContent ?? title}</div>
+                <div ref={head} className="text-card-title leading-snug font-semibold text-ink whitespace-pre-wrap break-words">{titleContent ?? title}</div>
               </>
             ) : (
               <>
@@ -338,7 +342,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                     </div>
                   </div>
                 ) : kickerLine}
-                <div ref={head} className="text-[13.5px] font-medium text-ink">{titleContent ?? title}</div>
+                <div ref={head} className="text-[13.5px] font-medium text-ink whitespace-pre-wrap break-words">{titleContent ?? title}</div>
               </>
             )}
           </div>
@@ -597,6 +601,62 @@ function QuestionPager({ page, total, answered, goTo }: {
   );
 }
 
+const QUESTION_BODY_ELEMENTS = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "em", "del", "code", "pre", "blockquote", "a", "br", "hr"];
+const questionBodyLinks: Components = {
+  a: ({ href, title, children }) => href
+    ? <a href={href} title={title} target="_blank" rel="noreferrer noopener">{children}</a>
+    : <>{children}</>,
+};
+const foldedQuestionBodyLinks: Components = { a: ({ children }) => <>{children}</> };
+
+function QuestionBodyPreview({ text, markdown }: { text: string; markdown: boolean }) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const content = useRef<HTMLDivElement>(null);
+  const limit = useRef<HTMLSpanElement>(null);
+  const [size, setSize] = useState({ height: 0, limit: 0 });
+  const cut = size.height > size.limit;
+
+  useLayoutEffect(() => {
+    const words = content.current;
+    const cap = limit.current;
+    if (!words || !cap) return;
+    // Measure the limit independently of the transition so the focused button stays mounted while closing.
+    const measure = () => {
+      const height = words.offsetHeight;
+      const limit = cap.offsetHeight;
+      setSize((previous) => previous.height === height && previous.limit === limit ? previous : { height, limit });
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    observer?.observe(words);
+    observer?.observe(cap);
+    return () => observer?.disconnect();
+  }, [text, markdown]);
+
+  return (
+    <div data-question-body className="mb-2 min-w-0 rounded-control bg-inset px-3 py-2 text-meta font-normal leading-relaxed text-ink">
+      {cut && (
+        <DisclosureButton kind="full" open={open} onToggle={() => setOpen((value) => !value)} controls={id}
+          className="mb-1 -ml-2 motion-reduce:[&_*]:transition-none" />
+      )}
+      <div id={id} className="question-body-preview relative overflow-clip" data-folded={cut && !open || undefined}
+        style={open && cut ? { maxHeight: size.height } : undefined}>
+        <span ref={limit} className="question-body-limit" aria-hidden="true" />
+        <div ref={content} className={markdown ? "prose-j prose-sm prose-compact flow-root" : "whitespace-pre-wrap break-words"}>
+          {markdown ? (
+            // Use only the display subset here. Every fence stays ordinary code, including view and diagram fences.
+            <ReactMarkdown remarkPlugins={[remarkGfm]} allowedElements={QUESTION_BODY_ELEMENTS} skipHtml unwrapDisallowed
+              urlTransform={(url) => safeWebURL(url)} components={cut && !open ? foldedQuestionBodyLinks : questionBodyLinks}>
+              {text}
+            </ReactMarkdown>
+          ) : text}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean> }) {
   const ime = useComposition();
   const qs = ix.questions ?? [];
@@ -666,7 +726,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
         return;
       }
       const el = e.target instanceof Element ? e.target : null;
-      if (el && (el.closest(EDITABLE) || (el as HTMLElement).isContentEditable || (el.closest("[data-card-keys]") ?? root) !== root)) return;
+      if (el && (el.closest(EDITABLE) || el.closest("[data-context-view], [data-question-body]") || (el as HTMLElement).isContentEditable || (el.closest("[data-card-keys]") ?? root) !== root)) return;
       const opt = q.options?.[Number(e.key) - 1];
       if (!opt || (localOnly && opt.action !== "defer")) return;
       e.preventDefault();
@@ -766,7 +826,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       kicker={q.header || t("chat-interactions.question")}
       kind={{ icon: "hand", word: t("chat-interactions.question"), tone: "needs", detail: q.header || undefined }}
       title={q.question}
-      titleContent={ix.format === "markdown" ? <Markdown text={q.question} small compact /> : q.question.includes("`") ? renderInlineCode(q.question) : undefined}
+      titleContent={ix.format === "markdown" ? <div className="font-normal whitespace-normal"><Markdown text={q.question} small compact /></div> : q.question.includes("`") ? renderInlineCode(q.question) : undefined}
       looking={looking}
       cardKeys={keys}
       tapGuard={tapGuard}
@@ -807,6 +867,8 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           </dl>
         </div>
       )}
+      {q.body?.trim() && <QuestionBodyPreview key={`${ix.id}:${qi}`} text={q.body} markdown={q.body_format?.trim() === "markdown"} />}
+      {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
       <div key={qi} className="flex flex-col gap-1.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => (
           <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker row sending={busy && singleChoiceAutoSubmit && (picked[qi] ?? []).includes(o.label)} />
@@ -984,6 +1046,7 @@ const SecretRunCard = lazyPage(() => import("./SecretCards").then((m) => m.Secre
 const SecretHandoffCard = lazyPage(() => import("./SecretCards").then((m) => m.SecretHandoffCard));
 const ElicitationCard = lazyPage(() => import("./ElicitationCard").then((m) => m.ElicitationCard));
 const MultiScreenCard = lazyPage(() => import("./MultiScreenCard").then((m) => m.MultiScreenCard));
+const ArtifactDraftCard = lazyPage(() => import("../artifacts/ArtifactDraftCard").then((m) => m.ArtifactDraftCard));
 /** Their chunks loaded, so a card draws at once (tests). */
 export const preloadInteractionCards = () => Promise.all([SecretRunCard.preload(), SecretHandoffCard.preload(), ElicitationCard.preload(), MultiScreenCard.preload()]);
 
@@ -1543,6 +1606,11 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const card = held ? <SupervisorHeldCard key={ix.id} ix={ix} />
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
+    : ix.kind === "question" && ix.tool_name === "web_publish" ? (
+      <Suspense fallback={<QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />}>
+        <ArtifactDraftCard key={ix.id} ix={ix} fallback={<QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />} />
+      </Suspense>
+    )
     : ix.kind === "question" ? <QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />
     : ix.kind === "plan" ? <PlanCard ix={ix} />
     : isSecretRun(ix) ? <PermissionCardFrame key={ix.id} ix={ix}><SecretRunCard ix={ix} /></PermissionCardFrame>

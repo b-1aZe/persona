@@ -699,6 +699,8 @@ data class Session(
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
     /** An assistant conversation put away (POST /api/v1/assistant/conversations/{id}/archive): kept, not listed. */
     @SerialName("archived") val archived: Boolean = false,
+    /** Permanent manager tombstone (`DELETE /api/v1/assistant/conversations/{id}`): hidden from lists and read-only tombstones. */
+    @SerialName("deleted") val deleted: Boolean = false,
     /** Guest assistant room (never rewindable; degrades edit to Edit as new, #18238). */
     @SerialName("guest") val guest: Boolean = false,
     /** User-defined labels; null on an older hub and where the hub omits an empty set. */
@@ -1439,6 +1441,8 @@ data class Question(
     @SerialName("header") val header: String? = null,
     @SerialName("multi_select") val multiSelect: Boolean = false,
     @SerialName("options") val options: List<QuestionOption> = emptyList(),
+    val body: String? = null,
+    @SerialName("body_format") val bodyFormat: String? = null,
 )
 
 @KeepGeneratedSerializer
@@ -1623,6 +1627,8 @@ data class Interaction(
     @SerialName("reviewer_model") val reviewerModel: String? = null,
     @SerialName("review_kind") val reviewKind: ReviewKind? = null,
     @SerialName("review_content_hash") val reviewContentHash: String? = null,
+    /** Optional display evidence for a question. Kept as JSON so invalid evidence cannot discard the question. */
+    @SerialName("context_view") val contextView: JsonElement? = null,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
