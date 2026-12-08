@@ -21,12 +21,12 @@ final class DirectionRowsUITests: XCTestCase {
         self.hub = hub
     }
 
-    @MainActor private func launch(_ extra: [String] = [], tab: String = "assistant") {
+    @MainActor private func launch(_ extra: [String] = [], tab: String = "assistant", conversation: String? = nil) {
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         // The hub's default assistant whatever an earlier run left picked (`assistant.manager` outlives a launch; an
         // argument does not write it).
-        let assistant = tab == "assistant" ? ["-newAssistant", "YES"] : []
+        let assistant = conversation.map { ["-openAssistant", $0] } ?? (tab == "assistant" ? ["-newAssistant", "YES"] : [])
         app.launchArguments = ["-pairURL", pair, "-tab", tab, "-dev.openChat", "", "-assistant.manager", "{}"] + assistant + extra
         app.launchPinned()
     }
@@ -221,7 +221,9 @@ final class DirectionRowsUITests: XCTestCase {
     @MainActor private func openFirstLead() {
         let toggle = app.buttons.matching(identifier: "sidebar-direction-toggle")
             .matching(NSPredicate(format: "label BEGINSWITH %@", "Persona 产品")).firstMatch
-        XCTAssertTrue(toggle.waitForExistence(timeout: 15), "no fold for Persona 产品:\n\(app.debugDescription)")
+        // The drawer can keep its scroll position below this row after switching conversations.
+        for _ in 0..<6 where !toggle.isHittable { sidebarList.swipeDown(velocity: .slow) }
+        XCTAssertTrue(reveal(toggle), "no fold for Persona 产品:\n\(app.debugDescription)")
         if toggle.value as? String != "已展开" { toggle.tap() }
         sleep(1)
     }
@@ -480,16 +482,17 @@ final class DirectionRowsUITests: XCTestCase {
         try checkDirectionChatOnPhone(filed: true, swipe: true)
     }
 
-    @MainActor func testSidebarWorkerBackFromTheMergedPhoneDrawer() throws {
-        try checkDirectionChatOnPhone(filed: false, swipe: false, layout: "sidebar")
+    @MainActor func testSidebarFiledChatBackFromTheMergedPhoneDrawer() throws {
+        try checkDirectionChatOnPhone(filed: true, swipe: false, layout: "sidebar")
     }
 
     @MainActor private func checkDirectionChatOnPhone(filed: Bool, swipe: Bool, layout: String = "separate") throws {
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the iPhone drawer") }
         try mockReset()
         launch(Self.firstLeadOpen + ["-probes", "YES", "-holdChromeOpen", "YES", "-app.navigation", layout,
-                                     "-shell.tabs.noticeSeen", "YES"])
-        pickAnotherConversation()
+                                     "-shell.tabs.noticeSeen", "YES"],
+               conversation: layout == "sidebar" ? "server/\(Self.originID)" : nil)
+        if layout == "sidebar" { assertChat(Self.originID) } else { pickAnotherConversation() }
         XCTAssertTrue(drawerClose.waitForNonExistence(timeout: 5), "the conversation starts with its drawer closed")
         openSidebar()
         let row = directionChatRow(filed: filed)
@@ -645,22 +648,24 @@ final class DirectionRowsUITests: XCTestCase {
     }
 
     @MainActor private func directionChatRow(filed: Bool, child: Bool = false) -> XCUIElement {
+        let id = filed ? "sidebar-direction-filed" : "sidebar-direction-agent"
+        let title = filed ? "整理首页改版的设计稿" : child ? "整理发布说明" : "补齐网络层的单元测试"
+        let row = app.buttons.matching(identifier: id)
+            .matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        if filed && row.isHittable { return row }
         openFirstLead()
         if !filed {
             let fold = app.buttons.matching(identifier: "sidebar-direction-task-toggle")
                 .matching(NSPredicate(format: "label CONTAINS %@", "天气 App 发 1.3 版")).firstMatch
             XCTAssertTrue(reveal(fold), "the weather task's Agent fold is missing")
-            fold.tap()
+            fold.tapCenter()
+            XCTAssertEqual(fold.value as? String, "已展开", "the weather task did not expand")
             if child {
                 let children = app.buttons.matching(identifier: "sidebar-direction-agent-toggle").firstMatch
                 XCTAssertTrue(reveal(children), "the child Agents' fold is missing")
-                children.tap()
+                children.tapCenter()
             }
         }
-        let id = filed ? "sidebar-direction-filed" : "sidebar-direction-agent"
-        let title = filed ? "整理首页改版的设计稿" : child ? "整理发布说明" : "补齐网络层的单元测试"
-        let row = app.buttons.matching(identifier: id)
-            .matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
         XCTAssertTrue(reveal(row), "the direction's Agent row is missing")
         return row
     }
