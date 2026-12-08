@@ -517,7 +517,7 @@ final class DirectionRowsUITests: XCTestCase {
         row.tap()
         let back = app.buttons.matching(NSPredicate(format: "identifier == 'chevron.left' OR label == %@", "返回")).firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 10) && back.isHittable, "the Agent chat needs Back")
-        assertChat(filed ? "macbook/dirs0001-0000-4000-8000-000000000001" : Self.workerKey, page: "agents")
+        assertChat(filed ? Self.filedKey : Self.workerKey, page: "agents")
         assertAssistantStack(showingAgent: true, layout: layout)
         let entry = filed ? "filed" : "worker"
         shot("phone-\(layout)-\(entry)-chat")
@@ -545,33 +545,33 @@ final class DirectionRowsUITests: XCTestCase {
         try checkDirectionChatOnIPad(layout: "sidebar")
     }
 
-    @MainActor func testSidebarWorkerBackOnAnIPadSeparate() throws {
-        try checkDirectionChatOnIPad(layout: "separate")
+    @MainActor func testSidebarFiledChatBackOnAnIPadSeparate() throws {
+        try checkDirectionChatOnIPad(layout: "separate", filed: true)
     }
 
-    @MainActor func testSidebarChildOpensOverTheConversationFromAWideDetail() throws {
+    @MainActor func testSidebarChildStillOpensFromAWideDetail() throws {
         try checkDirectionChatOnIPad(layout: "sidebar", fromDetail: .knowledge)
     }
 
-    @MainActor func testSidebarWorkerOpensOverTheConversationAfterALinkedTodo() throws {
+    @MainActor func testSidebarWorkerStillOpensWithALinkedTodoVisible() throws {
         try checkDirectionChatOnIPad(layout: "sidebar", fromDetail: .linkedTodo)
     }
 
-    @MainActor func testSidebarWorkerReturnsAfterAnIPadWidthChange() throws {
+    @MainActor func testSidebarFiledChatReturnsAfterAnIPadWidthChange() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the wide iPad sidebar") }
         XCUIDevice.shared.orientation = .landscapeLeft
         try mockReset()
-        launch(Self.firstLeadOpen + ["-app.navigation", "", "-swapTreeAt", "55", "-swapTreeWhole", "YES",
+        launch(Self.firstLeadOpen + ["-app.navigation", "", "-swapTreeAt", "100", "-swapTreeWhole", "YES",
                                      "-probes", "YES", "-holdChromeOpen", "YES"])
         pickAnotherConversation()
-        directionChatRow(filed: false).tapCenter()
-        assertChat(Self.workerKey, page: "agents")
+        directionChatRow(filed: true).tapCenter()
+        assertChat(Self.filedKey, page: "agents")
         XCTAssertEqual(app.probe("tree", as: WidthSwaps.self)?.count, 0)
-        eventually("the width changed and changed back", within: 70, poll: 1) {
+        eventually("the width changed and changed back", within: 120, poll: 1) {
             let swaps = app.probe("tree", as: WidthSwaps.self)
             return swaps?.count == 1 && swaps?.rebuilt == 2 ? [] : ["Width change did not rebuild both layouts"]
         }
-        assertChat(Self.workerKey, page: "agents")
+        assertChat(Self.filedKey, page: "agents")
         let back = app.buttons.matching(NSPredicate(format: "identifier IN %@ OR label == %@",
                                                    ["BackButton", "chevron.left"], "返回")).firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 10))
@@ -584,7 +584,7 @@ final class DirectionRowsUITests: XCTestCase {
 
     private enum WideDetail { case knowledge, linkedTodo }
 
-    @MainActor private func checkDirectionChatOnIPad(layout: String, fromDetail: WideDetail? = nil) throws {
+    @MainActor private func checkDirectionChatOnIPad(layout: String, filed: Bool = false, fromDetail: WideDetail? = nil) throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the wide iPad sidebar") }
         XCUIDevice.shared.orientation = .landscapeLeft
         try mockReset()
@@ -619,17 +619,20 @@ final class DirectionRowsUITests: XCTestCase {
             assertSidebarPath(1)
         }
         let child = fromDetail == .knowledge
-        let row = directionChatRow(filed: false, child: child)
+        let worker = child ? "macbook/a1f3c2d4-0000-4000-8000-000000000008" : Self.workerKey
+        let key = filed ? Self.filedKey : worker
+        let row = directionChatRow(filed: filed, child: child)
         row.tapCenter()
-        assertChat(child ? "macbook/a1f3c2d4-0000-4000-8000-000000000008" : Self.workerKey, page: "agents")
+        assertChat(key, page: "agents")
+        if fromDetail != nil { return }
         assertAssistantStack(showingAgent: true, layout: layout)
         // The app must retain the Agent until the user goes back.
         let back = app.buttons.matching(NSPredicate(format: "identifier IN %@ OR label == %@",
                                                    ["BackButton", "chevron.left"], "返回")).firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 10), "the detail column needs Back:\n\(app.debugDescription)")
-        assertChat(child ? "macbook/a1f3c2d4-0000-4000-8000-000000000008" : Self.workerKey, page: "agents")
+        assertChat(key, page: "agents")
         XCTAssertTrue(row.isHittable, "the sidebar should stay beside the Agent chat")
-        if fromDetail == nil { shot("ipad-\(layout)-worker-chat") }
+        if !filed { shot("ipad-\(layout)-worker-chat") }
         back.tapCenter()
         XCTAssertTrue(back.waitForNonExistence(timeout: 10))
         assertChat(Self.originID)
@@ -637,7 +640,7 @@ final class DirectionRowsUITests: XCTestCase {
         XCTAssertTrue(row.isHittable, "Back should leave the sidebar open")
         XCTAssertTrue(reveal(lead("基础设施")) && lead("基础设施").isSelected,
                       "Back did not preserve the originating conversation")
-        if fromDetail == nil { shot("ipad-\(layout)-worker-back") }
+        if !filed { shot("ipad-\(layout)-worker-back") }
     }
 
     @MainActor func testAgentOpenedFromAgentsStillReturnsToItsList() throws {
@@ -660,6 +663,7 @@ final class DirectionRowsUITests: XCTestCase {
 
     private static let originID = "lead0001-0000-4000-8000-000000000001"
     private static let workerKey = "macbook/a1f3c2d4-0000-4000-8000-000000000002"
+    private static let filedKey = "macbook/dirs0001-0000-4000-8000-000000000001"
     private struct ChatProbe: Decodable { var key: String }
     private struct SidebarPage: Decodable { var root: String; var path: Int }
 

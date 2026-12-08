@@ -36,8 +36,6 @@ struct AssistantView: View {
     @State private var path = NavigationPath()
     #if os(iOS)
     @State private var drawerDirectionChat: SessionKey?
-    @State private var directionStack = StackStillWatcher()
-    @State private var directionAfterPop: (route: InboxChatRoute, conversation: SessionKey?, requestSerial: Int?, reveal: Int)?
     #endif
     #if os(iOS)
     /// The Sidebar layout (#6332): this page is the root of the page beside the sidebar, without a stack of its own; its
@@ -442,15 +440,6 @@ struct AssistantView: View {
         // No system bar: the top bar floats over the conversation with a fog under it (it scrolls beneath).
         .toolbarVisibility(.hidden, for: .navigationBar)
         .background { RootBarHidden(atRoot: atRoot, roots: embedded ? unified : nil) }
-        #if os(iOS)
-        .background {
-            if taskDetailByValue {
-                StackStillProbe(watcher: directionStack)
-                WindowEntryProbe(entered: resumeDirectionAfterPop)
-            }
-        }
-        .onAppear(perform: resumeDirectionAfterPop)
-        #endif
         .overlay(alignment: .top) {
             AssistantTopBar(key: pending == nil ? current : nil,
                             sidebarIsColumn: widthClass == .regular,
@@ -847,31 +836,21 @@ struct AssistantView: View {
 
     /// A worker or filed Agent is a drill-down over the selected Assistant conversation.
     private func openSidebarDirectionAgent(_ key: SessionKey) {
+        // A wide column can be beside another page. Keep its sidebar picks on their existing route.
+        if taskDetailByValue && (!atRoot || unified?.atRoot != true) {
+            openTodoAgentChat(key, in: model)
+            return
+        }
         let chat: ((InboxChatRoute) -> Void)? = placesByValue ? { route in
-            var transaction = Transaction()
-            let replacingDetail = !atRoot || unified?.atRoot == false
-            #if os(iOS)
-            let waitsForConversation = taskDetailByValue && (replacingDetail || directionAfterPop != nil)
-            if waitsForConversation {
-                directionAfterPop = (route, current, request?.serial, model.assistantReveal)
-            }
-            #endif
-            if replacingDetail {
-                // Replace the detail over the selected conversation before opening the chat.
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    leavePlace()
-                    backToRoot()
-                }
-            }
-            #if os(iOS)
-            if waitsForConversation {
+            if atRoot && unified?.atRoot != false {
+                pushAgent(route, fromDirection: true)
                 return
             }
-            #endif
-            if replacingDetail {
-                withTransaction(transaction) { pushAgent(route, fromDirection: true) }
-            } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                leavePlace()
+                backToRoot()
                 pushAgent(route, fromDirection: true)
             }
         } : nil
@@ -880,23 +859,6 @@ struct AssistantView: View {
         }
         if activeDrawer.isOut { activeDrawer.close() }
     }
-
-    #if os(iOS)
-    /// The conversation is back in the window. Let its pop finish before applying the latest pick (#1941).
-    private func resumeDirectionAfterPop() {
-        guard directionAfterPop != nil else { return }
-        DispatchQueue.main.async {
-            directionStack.whenStill {
-                guard let pending = directionAfterPop else { return }
-                directionAfterPop = nil
-                guard !leaving, current == pending.conversation, request?.serial == pending.requestSerial,
-                      model.assistantReveal == pending.reveal,
-                      atRoot, unified?.atRoot == true else { return }
-                pushAgent(pending.route, fromDirection: true)
-            }
-        }
-    }
-    #endif
 
     /// A page the shell asked for (the drawer, the home page): from the conversation's root, so back comes to it. A place
     /// comes back as it was left, the place in front is kept for coming back to it, and the place already in front goes
