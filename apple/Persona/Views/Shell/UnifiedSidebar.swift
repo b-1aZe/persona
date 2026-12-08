@@ -250,6 +250,10 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     private func persona(_ part: AssistantSidebarPart) -> AssistantSidebar {
         AssistantSidebar(current: state.atRoot ? model.assistantCurrent : nil,
                          open: open,
+                         openDirectionAgent: { key in
+                             router?.sidebarDirectionAgent = key
+                             showList?.hideOverlay?()
+                         },
                          newConversation: { show(.newConversation) },
                          openProfile: { show(.profile) },
                          openRoutines: { show(.routines) },

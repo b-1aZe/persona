@@ -79,8 +79,7 @@ struct ChatView: View {
     @State private var debugImages: [ImagePayload]?
     @State private var showTodoDetail = false
     /// A task a hub link in this chat opened (`/todos?id=…`, #2696): its detail rises like a link.
-    @State private var linkedTodo: TodoDetailRoute?
-    /// A knowledge entry or computer a link in this chat opened (#9926); a to-do keeps `linkedTodo`.
+    /// A to-do, knowledge entry or computer a link in this chat opened.
     @State private var hubSheet: HubLinkSheet?
     @State private var showLink = false
     @State private var pane: SessionPane = .chat
@@ -195,6 +194,7 @@ struct ChatView: View {
     @Environment(\.splitDetail) private var split
     /// A task's detail goes on the stack's path, not pushed by view from here (#13156).
     @Environment(\.taskDetailByValue) private var taskDetailByValue
+    @Environment(\.splitPush) private var splitPush
     @Environment(\.splitShowList) private var showList
     /// The Persona conversation in the shell (docs/apple/ios.md「New shell」).
     @Environment(\.shellChat) private var shellChat
@@ -778,11 +778,6 @@ struct ChatView: View {
         // Pushed into the detail column in regular width (iPad, #2816), a sheet otherwise.
         .stackSegment()
         .hubLinkSheet($hubSheet)
-        .detailPresentation(item: $linkedTodo) { r in
-            DetailStack {
-                TodoDetailView(todoID: r.id).sheetDone { linkedTodo = nil }
-            }
-        }
         .detailPresentation(isPresented: $showTodoDetail) {
             if let s = session, let todoID = s.todo?.id,
                 TodosLogic.isOnTodosHub(sessionGroup: s.key.group, hubGroup: model.hub?.group) {
@@ -798,7 +793,7 @@ struct ChatView: View {
     /// A page opened from a message covers the main chat even while its underlying view stays mounted.
     private var coveredMainChat: Bool? {
         guard replySpeechContext != nil, style == .assistant, !backgroundActivity, key == model.assistantMain else { return nil }
-        return link != nil || viewingImages != nil || file != nil || openedKnowledge != nil || linkedTodo != nil
+        return link != nil || viewingImages != nil || file != nil || openedKnowledge != nil
             || hubSheet != nil || previewing || planOpen || showAssistantModel || readinessRoute != nil || showTodoDetail
     }
     #endif
@@ -1413,6 +1408,15 @@ struct ChatView: View {
     }
     #endif
 
+    /// Links on the wide Assistant stack share the path used by the sidebar's drill-downs.
+    private func openLinkedDetail(_ page: HubLinkSheet) {
+        if taskDetailByValue, let splitPush {
+            splitPush.push(page)
+        } else {
+            hubSheet = page
+        }
+    }
+
     /// Opens a port of this conversation's machine: the phone listens for it and the sheet loads it from there; a
     /// port nothing listens on any more says so (its badge turns gray).
     /// A link to a page of a paired hub the app has itself (HubPageLink, #2696: the assistant's links to an agent, a
@@ -1434,7 +1438,7 @@ struct ChatView: View {
             #else
             Haptics.tap()
             #endif
-            linkedTodo = TodoDetailRoute(id: id)
+            openLinkedDetail(.todo(id))
             return true
         case .agent(let machine, let session, let at):
             target = model.linkedSession(group, machine: machine, session: session)
@@ -1447,7 +1451,7 @@ struct ChatView: View {
             // Any other page of the route table (#9926): where the app has it, a detail over this chat.
             guard let opened = model.openHubPage(page, group: group) else { return false }
             Haptics.tap()
-            if case .sheet(let s) = opened { hubSheet = s }
+            if case .sheet(let page) = opened { openLinkedDetail(page) }
             return true
         }
         Haptics.tap()

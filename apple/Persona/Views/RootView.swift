@@ -389,6 +389,8 @@ struct RootView: View {
 @MainActor @Observable final class PadRouter: TabRouter {
     /// What the Persona tab is asked to show; `serial` makes the same request count twice.
     private(set) var request: (page: ShellPage, serial: Int)?
+    /// Taken once by the Assistant stack beside the shared sidebar.
+    var sidebarDirectionAgent: SessionKey?
     /// The tab in front, for Settings to go back to.
     @ObservationIgnored private var front = AppTab.assistant
     /// The Sidebar layout (#6332): no tabs, one page beside the sidebar. A route to Persona goes back to the conversation

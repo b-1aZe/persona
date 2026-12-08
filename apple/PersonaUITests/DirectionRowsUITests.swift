@@ -21,13 +21,13 @@ final class DirectionRowsUITests: XCTestCase {
         self.hub = hub
     }
 
-    @MainActor private func launch(_ extra: [String] = []) {
+    @MainActor private func launch(_ extra: [String] = [], tab: String = "assistant") {
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         // The hub's default assistant whatever an earlier run left picked (`assistant.manager` outlives a launch; an
         // argument does not write it).
-        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-newAssistant", "YES", "-dev.openChat", "",
-                               "-assistant.manager", "{}"] + extra
+        let assistant = tab == "assistant" ? ["-newAssistant", "YES"] : []
+        app.launchArguments = ["-pairURL", pair, "-tab", tab, "-dev.openChat", "", "-assistant.manager", "{}"] + assistant + extra
         app.launchPinned()
     }
 
@@ -89,7 +89,10 @@ final class DirectionRowsUITests: XCTestCase {
     @MainActor private func openSidebar(timeout: TimeInterval = 30) {
         let all = app.buttons["sidebar-todos"].firstMatch
         let list = sidebarList
-        let open = { (all.exists && all.isHittable) || (list.exists && list.isHittable) }
+        let open = {
+            if UIDevice.current.userInterfaceIdiom == .phone { return self.drawerClose.exists }
+            return (all.exists && all.isHittable) || (list.exists && list.isHittable)
+        }
         let end = Date().addingTimeInterval(timeout)
         // The drawer's button: the conversation's, a shell place's (the Inbox), or the Sidebar layout's.
         let buttons = NSPredicate(format: "identifier IN %@", ["assistant-sidebar-button", "shell-place-sidebar", "sidebar-drawer-button"])
@@ -104,6 +107,10 @@ final class DirectionRowsUITests: XCTestCase {
             }
         }
         XCTAssertTrue(open(), "the sidebar did not open:\n\(app.debugDescription)")
+    }
+
+    @MainActor private var drawerClose: XCUIElement {
+        app.descendants(matching: .any)["assistant-drawer-close"].firstMatch
     }
 
     /// The sidebar's list: on a phone it inherits the drawer's identifier; the iPad's column is the list of its rows.
@@ -461,6 +468,201 @@ final class DirectionRowsUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["direction-page"].exists,
                        "‹ goes to the second chat, not to the first page:\n\(app.debugDescription)")
         XCTAssertFalse(app.buttons["inbox.more"].firstMatch.exists, "nor to the Inbox:\n\(app.debugDescription)")
+    }
+
+    // MARK: Chats opened from the Assistant sidebar (#25462)
+
+    @MainActor func testSidebarWorkerBackButtonReturnsToTheConversation() throws {
+        try checkDirectionChatOnPhone(filed: false, swipe: false, layout: "tabs")
+    }
+
+    @MainActor func testSidebarFiledChatEdgeSwipeReturnsToTheConversation() throws {
+        try checkDirectionChatOnPhone(filed: true, swipe: true)
+    }
+
+    @MainActor func testSidebarWorkerBackFromTheMergedPhoneDrawer() throws {
+        try checkDirectionChatOnPhone(filed: false, swipe: false, layout: "sidebar")
+    }
+
+    @MainActor private func checkDirectionChatOnPhone(filed: Bool, swipe: Bool, layout: String = "separate") throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the iPhone drawer") }
+        try mockReset()
+        launch(Self.firstLeadOpen + ["-probes", "YES", "-holdChromeOpen", "YES", "-app.navigation", layout,
+                                     "-shell.tabs.noticeSeen", "YES"])
+        pickAnotherConversation()
+        XCTAssertTrue(drawerClose.waitForNonExistence(timeout: 5), "the conversation starts with its drawer closed")
+        openSidebar()
+        let row = directionChatRow(filed: filed)
+        row.tap()
+        let back = app.buttons.matching(NSPredicate(format: "identifier == 'chevron.left' OR label == %@", "返回")).firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10) && back.isHittable, "the Agent chat needs Back")
+        assertChat(filed ? "macbook/dirs0001-0000-4000-8000-000000000001" : Self.workerKey, page: "agents")
+        assertAssistantDepth(pushed: true, layout: layout)
+        let entry = filed ? "filed" : "worker"
+        shot("phone-\(layout)-\(entry)-chat")
+        if swipe {
+            let window = app.windows.firstMatch
+            let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+            let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
+        } else {
+            back.tap()
+        }
+        XCTAssertTrue(back.waitForNonExistence(timeout: 10), "the Agent chat did not pop")
+        assertChat(Self.originID)
+        assertAssistantDepth(pushed: false, layout: layout)
+        XCTAssertTrue(drawerClose.waitForNonExistence(timeout: 5), "Back returns to the conversation with its drawer closed")
+        shot("phone-\(layout)-\(entry)-back")
+        openSidebar()
+        XCTAssertTrue(reveal(lead("基础设施")) && lead("基础设施").isSelected,
+                      "Back did not preserve the originating conversation")
+        XCTAssertTrue(reveal(row), "the same direction row should still be open")
+        shot("phone-\(layout)-\(entry)-drawer")
+    }
+
+    @MainActor func testSidebarWorkerBackOnAnIPadMerged() throws {
+        try checkDirectionChatOnIPad(layout: "sidebar")
+    }
+
+    @MainActor func testSidebarWorkerBackOnAnIPadSeparate() throws {
+        try checkDirectionChatOnIPad(layout: "separate")
+    }
+
+    @MainActor func testSidebarChildOpensOverTheConversationFromAWideDetail() throws {
+        try checkDirectionChatOnIPad(layout: "sidebar", fromDetail: .knowledge)
+    }
+
+    @MainActor func testSidebarWorkerOpensOverTheConversationAfterALinkedTodo() throws {
+        try checkDirectionChatOnIPad(layout: "sidebar", fromDetail: .linkedTodo)
+    }
+
+    private enum WideDetail { case knowledge, linkedTodo }
+
+    @MainActor private func checkDirectionChatOnIPad(layout: String, fromDetail: WideDetail? = nil) throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the wide iPad sidebar") }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        try mockReset()
+        if fromDetail == .linkedTodo {
+            var reply = URLComponents(string: hub + "/mock/incoming")!
+            reply.queryItems = [
+                URLQueryItem(name: "mid", value: "server"),
+                URLQueryItem(name: "sid", value: Self.originID),
+                URLQueryItem(name: "text", value: "[Open the weather task](\(hub!)/todos?id=todo_weather)")
+            ]
+            _ = try Data(contentsOf: reply.url!)
+        }
+        let knowledge = fromDetail == .knowledge ? ["-showKnowledgeEntry", "people/lilei"] : []
+        launch(Self.firstLeadOpen + ["-app.navigation", layout, "-holdChromeOpen", "YES", "-probes", "YES"] + knowledge)
+        pickAnotherConversation()
+        let source = lead("基础设施")
+        XCTAssertTrue(source.isHittable && source.frame.maxX < app.windows.firstMatch.frame.midX,
+                      "the sidebar should remain beside the conversation after selecting it")
+        switch fromDetail {
+        case .knowledge:
+            let entry = app.buttons["sidebar-知识库"].firstMatch
+            XCTAssertTrue(reveal(entry))
+            entry.tap()
+            XCTAssertTrue(app.staticTexts["李雷"].firstMatch.waitForExistence(timeout: 10), "the Knowledge detail did not open")
+        case .linkedTodo:
+            let link = app.links["Open the weather task"].firstMatch
+            XCTAssertTrue(link.waitForExistence(timeout: 15) && link.isHittable)
+            link.tap()
+            let notes = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "主屏幕小组件、网络层补测试")).firstMatch
+            XCTAssertTrue(notes.waitForExistence(timeout: 15), "the linked to-do detail did not open")
+            assertAssistantDepth(pushed: true, layout: layout)
+        case nil:
+            break
+        }
+        let child = fromDetail == .knowledge
+        let row = directionChatRow(filed: false, child: child)
+        row.tap()
+        let back = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["chevron.left", "BackButton"])).firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10) && back.isHittable, "the detail column needs Back")
+        assertChat(child ? "macbook/a1f3c2d4-0000-4000-8000-000000000008" : Self.workerKey, page: "agents")
+        assertAssistantDepth(pushed: true, layout: layout)
+        XCTAssertTrue(row.isHittable, "the sidebar should stay beside the Agent chat")
+        if fromDetail == nil { shot("ipad-\(layout)-worker-chat") }
+        back.tap()
+        XCTAssertTrue(back.waitForNonExistence(timeout: 10))
+        assertChat(Self.originID)
+        assertAssistantDepth(pushed: false, layout: layout)
+        XCTAssertTrue(row.isHittable, "Back should leave the sidebar open")
+        XCTAssertTrue(reveal(lead("基础设施")) && lead("基础设施").isSelected,
+                      "Back did not preserve the originating conversation")
+        if fromDetail == nil { shot("ipad-\(layout)-worker-back") }
+    }
+
+    @MainActor func testAgentOpenedFromAgentsStillReturnsToItsList() throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the iPhone Agents list") }
+        launch(["-app.tab", "chats", "-dev.grouping", "space", "-openAgentsFresh", "YES",
+                "-probes", "YES", "-holdChromeOpen", "YES"], tab: "dev")
+        app.expectShell(agents: true, "launching the Agents list", limit: 10)
+        XCTAssertTrue(app.buttons["agents.filter.all"].waitForExistence(timeout: 15), app.debugDescription)
+        let row = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["agents.row", "agents.compactRow"])).firstMatch
+        for _ in 0..<6 where !row.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(row.isHittable, "the Agents list needs a session:\n\(app.debugDescription)")
+        row.tapCenter()
+        let back = app.buttons["返回"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10) && back.isHittable)
+        back.tap()
+        XCTAssertTrue(back.waitForNonExistence(timeout: 10))
+        app.expectShell(agents: true, "Back from an Agent opened in the list")
+        XCTAssertTrue(row.isHittable)
+    }
+
+    private static let originID = "lead0001-0000-4000-8000-000000000001"
+    private static let workerKey = "macbook/a1f3c2d4-0000-4000-8000-000000000002"
+    private struct ChatProbe: Decodable { var key: String }
+    private struct SidebarPage: Decodable { var root: String; var path: Int }
+
+    @MainActor private func assertChat(_ key: String, page: String = "assistant") {
+        eventually("visible chat \(key)", within: 10) {
+            let chat = app.probe("chat", as: ChatProbe.self, page: page)?.key
+            return chat?.hasSuffix(key) == true ? [] : ["Visible chat: \(chat ?? "none")"]
+        }
+    }
+
+    @MainActor private func assertAssistantDepth(pushed: Bool, layout: String) {
+        if layout == "sidebar" || UIDevice.current.userInterfaceIdiom == .pad {
+            eventually("conversation stack", within: 5) {
+                let page = app.probe("sidebar-page", as: SidebarPage.self)
+                return page?.root == "conversation" && page?.path == (pushed ? 1 : 0) ? [] : ["Root: \(page?.root ?? "none"), path: \(page?.path ?? -1)"]
+            }
+        } else if UIDevice.current.userInterfaceIdiom == .phone {
+            eventually("Assistant stack", within: 5) {
+                let shell = app.shellShown
+                return shell?.selected == "assistant" && shell?.chatRoot == !pushed && shell?.drawerOpen == false ? [] : [app.shellTrace]
+            }
+        }
+    }
+
+    @MainActor private func pickAnotherConversation() {
+        openSidebar()
+        let source = lead("基础设施")
+        XCTAssertTrue(reveal(source), "the source conversation is missing")
+        source.tap()
+        assertChat(Self.originID)
+    }
+
+    @MainActor private func directionChatRow(filed: Bool, child: Bool = false) -> XCUIElement {
+        openFirstLead()
+        if !filed {
+            let fold = app.buttons.matching(identifier: "sidebar-direction-task-toggle")
+                .matching(NSPredicate(format: "label CONTAINS %@", "天气 App 发 1.3 版")).firstMatch
+            XCTAssertTrue(reveal(fold), "the weather task's Agent fold is missing")
+            fold.tap()
+            if child {
+                let children = app.buttons.matching(identifier: "sidebar-direction-agent-toggle").firstMatch
+                XCTAssertTrue(reveal(children), "the child Agents' fold is missing")
+                children.tap()
+            }
+        }
+        let id = filed ? "sidebar-direction-filed" : "sidebar-direction-agent"
+        let title = filed ? "整理首页改版的设计稿" : child ? "整理发布说明" : "补齐网络层的单元测试"
+        let row = app.buttons.matching(identifier: id)
+            .matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        XCTAssertTrue(reveal(row), "the direction's Agent row is missing")
+        return row
     }
 
     // MARK: Chats opened from the page on an iPad (#12603 review, sixth look 1)
