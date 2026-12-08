@@ -6337,7 +6337,7 @@ private struct AgentsListPending: View {
 
 /// Calls `entered` when its view goes into a window again after its first time: a stack's root page is taken out of
 /// the window under what is pushed over it and put back as a pop or a back swipe starts.
-private struct WindowEntryProbe: UIViewRepresentable {
+struct WindowEntryProbe: UIViewRepresentable {
     let entered: () -> Void
 
     final class Probe: UIView {

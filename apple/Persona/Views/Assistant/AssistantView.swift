@@ -35,6 +35,7 @@ struct AssistantView: View {
     /// Pages pushed by value: the shell's Inbox and Machines (and what they push themselves).
     @State private var path = NavigationPath()
     #if os(iOS)
+    @State private var drawerDirectionChat: SessionKey?
     @State private var directionStack = StackStillWatcher()
     @State private var directionAfterPop: (route: InboxChatRoute, conversation: SessionKey?, requestSerial: Int?, reveal: Int)?
     #endif
@@ -161,8 +162,8 @@ struct AssistantView: View {
     }
 
     #if os(iOS)
-    private var splitDirectionAgent: Binding<SessionKey?> {
-        guard let unified else { return .constant(nil) }
+    private var directionChat: Binding<SessionKey?> {
+        guard let unified else { return $drawerDirectionChat }
         @Bindable var sidebar = unified
         return $sidebar.directionAgent
     }
@@ -305,11 +306,11 @@ struct AssistantView: View {
         #endif
     }
 
-    /// The wide direction chat is pushed by view, outside the value path.
+    /// A direction chat is pushed by view, outside the value path.
     private var agentNavigationDepth: Int {
         let depth = navPath.wrappedValue.count
         #if os(iOS)
-        return unified?.directionAgent == nil ? depth : depth + 1
+        return directionChat.wrappedValue == nil ? depth : depth + 1
         #else
         return depth
         #endif
@@ -391,8 +392,7 @@ struct AssistantView: View {
     private var dressedRoot: some View {
         AnyView(rootPage)
         #if os(iOS)
-        .pushedAgentChat(splitDirectionAgent)
-        .background { if taskDetailByValue { StackStillProbe(watcher: directionStack) } }
+        .pushedAgentChat(directionChat)
         #endif
         .navigationDestination(isPresented: $showKnowledge) { KnowledgeView() }
         .navigationDestination(isPresented: $showRecordings) {
@@ -442,6 +442,15 @@ struct AssistantView: View {
         // No system bar: the top bar floats over the conversation with a fog under it (it scrolls beneath).
         .toolbarVisibility(.hidden, for: .navigationBar)
         .background { RootBarHidden(atRoot: atRoot, roots: embedded ? unified : nil) }
+        #if os(iOS)
+        .background {
+            if taskDetailByValue {
+                StackStillProbe(watcher: directionStack)
+                WindowEntryProbe(entered: resumeDirectionAfterPop)
+            }
+        }
+        .onAppear(perform: resumeDirectionAfterPop)
+        #endif
         .overlay(alignment: .top) {
             AssistantTopBar(key: pending == nil ? current : nil,
                             sidebarIsColumn: widthClass == .regular,
@@ -601,11 +610,13 @@ struct AssistantView: View {
             .onChange(of: agentNavigationDepth) { _, depth in
                 if !leaving { foldNav?.assistantPathDepthChanged(depth, tree: builtTree, shown: shownTree) }
             }
-            .onChange(of: unified?.directionAgent) { old, key in
+            #if os(iOS)
+            .onChange(of: directionChat.wrappedValue) { old, key in
                 if let old, key == nil, !leaving {
                     foldNav?.dismissDirectionAgent(old, tree: builtTree, shown: shownTree)
                 }
             }
+            #endif
             .onAppear { restoreFoldNavigationIfNeeded() })
     }
 
@@ -756,8 +767,8 @@ struct AssistantView: View {
         ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
         #endif
         #if os(iOS)
-        if fromDirection, embedded && widthClass == .regular, let unified {
-            unified.directionAgent = route.key
+        if fromDirection {
+            directionChat.wrappedValue = route.key
         } else {
             navPath.wrappedValue.append(route)
         }
@@ -839,6 +850,12 @@ struct AssistantView: View {
         let chat: ((InboxChatRoute) -> Void)? = placesByValue ? { route in
             var transaction = Transaction()
             let replacingDetail = !atRoot || unified?.atRoot == false
+            #if os(iOS)
+            let waitsForConversation = taskDetailByValue && (replacingDetail || directionAfterPop != nil)
+            if waitsForConversation {
+                directionAfterPop = (route, current, request?.serial, model.assistantReveal)
+            }
+            #endif
             if replacingDetail {
                 // Replace the detail over the selected conversation before opening the chat.
                 transaction.disablesAnimations = true
@@ -848,8 +865,7 @@ struct AssistantView: View {
                 }
             }
             #if os(iOS)
-            if taskDetailByValue, replacingDetail || directionAfterPop != nil {
-                pushDirectionAfterPop(route)
+            if waitsForConversation {
                 return
             }
             #endif
@@ -866,11 +882,9 @@ struct AssistantView: View {
     }
 
     #if os(iOS)
-    /// Apply the latest direction pick after the old detail has popped (#1941).
-    private func pushDirectionAfterPop(_ route: InboxChatRoute) {
-        let waiting = directionAfterPop != nil
-        directionAfterPop = (route, current, request?.serial, model.assistantReveal)
-        guard !waiting else { return }
+    /// The conversation is back in the window. Let its pop finish before applying the latest pick (#1941).
+    private func resumeDirectionAfterPop() {
+        guard directionAfterPop != nil else { return }
         DispatchQueue.main.async {
             directionStack.whenStill {
                 guard let pending = directionAfterPop else { return }
@@ -1225,6 +1239,7 @@ struct AssistantView: View {
         openedSpace = nil
         showRecordings = false
         #if os(iOS)
+        directionChat.wrappedValue = nil
         // A task pushed beside the sidebar (regular width, `detailPresentation`) is a page of this stack too: going
         // back to the root, or to another conversation, takes it away (else the next chat would push it again). A
         // phone's task sheet stays as it was.

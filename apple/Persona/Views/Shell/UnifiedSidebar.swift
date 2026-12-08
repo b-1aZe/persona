@@ -34,7 +34,7 @@ import PersonaWire
     /// (#8359, `SidebarPageRoots`). A pick replaces the root; only what is opened inside the page is pushed.
     /// Starts as a constant, no call: `RootView` holds a `UnifiedSidebar` in `@State` (performance rule P3).
     private(set) var roots = SidebarPageRoots.start
-    /// The direction Agent pushed over the Assistant conversation in the wide detail column.
+    /// The direction Agent pushed over the Assistant conversation beside or under the sidebar.
     var directionAgent: SessionKey?
     /// The root in front.
     var root: SidebarPageRoot { roots.current }

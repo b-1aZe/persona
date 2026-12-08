@@ -518,7 +518,7 @@ final class DirectionRowsUITests: XCTestCase {
         let back = app.buttons.matching(NSPredicate(format: "identifier == 'chevron.left' OR label == %@", "返回")).firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 10) && back.isHittable, "the Agent chat needs Back")
         assertChat(filed ? "macbook/dirs0001-0000-4000-8000-000000000001" : Self.workerKey, page: "agents")
-        assertAssistantDepth(pushed: true, layout: layout)
+        assertAssistantStack(showingAgent: true, layout: layout)
         let entry = filed ? "filed" : "worker"
         shot("phone-\(layout)-\(entry)-chat")
         if swipe {
@@ -531,7 +531,7 @@ final class DirectionRowsUITests: XCTestCase {
         }
         XCTAssertTrue(back.waitForNonExistence(timeout: 10), "the Agent chat did not pop")
         assertChat(Self.originID)
-        assertAssistantDepth(pushed: false, layout: layout)
+        assertAssistantStack(showingAgent: false, layout: layout)
         XCTAssertTrue(drawerClose.waitForNonExistence(timeout: 5), "Back returns to the conversation with its drawer closed")
         shot("phone-\(layout)-\(entry)-back")
         openSidebar()
@@ -577,7 +577,7 @@ final class DirectionRowsUITests: XCTestCase {
         XCTAssertTrue(back.waitForExistence(timeout: 10))
         back.tapCenter()
         assertChat(Self.originID)
-        assertAssistantDepth(pushed: false, layout: "sidebar")
+        assertAssistantStack(showingAgent: false, layout: "sidebar")
     }
 
     private struct WidthSwaps: Decodable { var count: Int; var rebuilt: Int }
@@ -616,13 +616,13 @@ final class DirectionRowsUITests: XCTestCase {
                 ? app.textFields.matching(NSPredicate(format: "value == %@", "天气 App 发 1.3 版")).firstMatch
                 : app.staticTexts["李雷"].firstMatch
             XCTAssertTrue(detail.waitForExistence(timeout: 15), "the linked detail did not open:\n\(app.debugDescription)")
-            assertAssistantDepth(pushed: true, layout: layout)
+            assertSidebarPath(1)
         }
         let child = fromDetail == .knowledge
         let row = directionChatRow(filed: false, child: child)
         row.tapCenter()
         assertChat(child ? "macbook/a1f3c2d4-0000-4000-8000-000000000008" : Self.workerKey, page: "agents")
-        assertAssistantDepth(pushed: false, layout: layout)
+        assertAssistantStack(showingAgent: true, layout: layout)
         // The app must retain the Agent until the user goes back.
         let back = app.buttons.matching(NSPredicate(format: "identifier IN %@ OR label == %@",
                                                    ["BackButton", "chevron.left"], "返回")).firstMatch
@@ -633,7 +633,7 @@ final class DirectionRowsUITests: XCTestCase {
         back.tapCenter()
         XCTAssertTrue(back.waitForNonExistence(timeout: 10))
         assertChat(Self.originID)
-        assertAssistantDepth(pushed: false, layout: layout)
+        assertAssistantStack(showingAgent: false, layout: layout)
         XCTAssertTrue(row.isHittable, "Back should leave the sidebar open")
         XCTAssertTrue(reveal(lead("基础设施")) && lead("基础设施").isSelected,
                       "Back did not preserve the originating conversation")
@@ -670,16 +670,21 @@ final class DirectionRowsUITests: XCTestCase {
         }
     }
 
-    @MainActor private func assertAssistantDepth(pushed: Bool, layout: String) {
+    @MainActor private func assertSidebarPath(_ depth: Int) {
+        eventually("conversation stack", within: 5) {
+            let page = app.probe("sidebar-page", as: SidebarPage.self)
+            return page?.root == "conversation" && page?.path == depth ? [] : ["Root: \(page?.root ?? "none"), path: \(page?.path ?? -1)"]
+        }
+    }
+
+    @MainActor private func assertAssistantStack(showingAgent: Bool, layout: String) {
         if layout == "sidebar" || UIDevice.current.userInterfaceIdiom == .pad {
-            eventually("conversation stack", within: 5) {
-                let page = app.probe("sidebar-page", as: SidebarPage.self)
-                return page?.root == "conversation" && page?.path == (pushed ? 1 : 0) ? [] : ["Root: \(page?.root ?? "none"), path: \(page?.path ?? -1)"]
-            }
+            // The Agent is pushed by view over the conversation root, outside the value path.
+            assertSidebarPath(0)
         } else if UIDevice.current.userInterfaceIdiom == .phone {
             eventually("Assistant stack", within: 5) {
                 let shell = app.shellShown
-                return shell?.selected == "assistant" && shell?.chatRoot == !pushed && shell?.drawerOpen == false ? [] : [app.shellTrace]
+                return shell?.selected == "assistant" && shell?.chatRoot == !showingAgent && shell?.drawerOpen == false ? [] : [app.shellTrace]
             }
         }
     }
