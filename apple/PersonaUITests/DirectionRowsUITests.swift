@@ -120,6 +120,8 @@ final class DirectionRowsUITests: XCTestCase {
         // In the Sidebar layout the drawer's host carries it and is no list (`SidebarLayoutPhoneTests.reach`).
         let host = app.descendants(matching: .any).matching(identifier: "assistant-sidebar").firstMatch
         if host.exists { return host }
+        let column = app.descendants(matching: .any)["unified-sidebar"].firstMatch.collectionViews.firstMatch
+        if column.exists { return column }
         // Never the direction page's list, which draws the sidebar's own to-do and Agent rows (`sidebar-direction-…`).
         return app.collectionViews.containing(NSPredicate(format: "identifier BEGINSWITH 'sidebar-'"))
             .matching(NSPredicate(format: "identifier != 'direction-page'")).firstMatch
@@ -204,6 +206,22 @@ final class DirectionRowsUITests: XCTestCase {
             usleep(400_000)
         }
         return element.exists && element.isHittable
+    }
+
+    /// In the wide column a clipped row can still report a hit under the sticky header or foot.
+    @MainActor private func revealDirectionRow(_ element: XCUIElement) -> Bool {
+        guard reveal(element) else { return false }
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return true }
+        let window = app.windows.firstMatch
+        let frame = window.frame
+        let band = (frame.minY + frame.height * 0.28)...(frame.minY + frame.height * 0.74)
+        let middle = window.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+        for _ in 0..<6 {
+            if band.contains(element.frame.midY), element.isHittable { return true }
+            let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: element.frame.midY < band.lowerBound ? 0.64 : 0.36))
+            middle.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        return band.contains(element.frame.midY) && element.isHittable
     }
 
     /// Show All N on the page, when the rows are more than five.
@@ -539,53 +557,80 @@ final class DirectionRowsUITests: XCTestCase {
         try checkDirectionChatOnIPad(layout: "sidebar", fromDetail: .linkedTodo)
     }
 
+    @MainActor func testSidebarWorkerReturnsAfterAnIPadWidthChange() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the wide iPad sidebar") }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        try mockReset()
+        launch(Self.firstLeadOpen + ["-app.navigation", "", "-swapTreeAt", "55", "-swapTreeWhole", "YES",
+                                     "-probes", "YES", "-holdChromeOpen", "YES"])
+        pickAnotherConversation()
+        directionChatRow(filed: false).tapCenter()
+        assertChat(Self.workerKey, page: "agents")
+        XCTAssertEqual(app.probe("tree", as: WidthSwaps.self)?.count, 0)
+        eventually("the width changed and changed back", within: 70, poll: 1) {
+            let swaps = app.probe("tree", as: WidthSwaps.self)
+            return swaps?.count == 1 && swaps?.rebuilt == 2 ? [] : ["Width change did not rebuild both layouts"]
+        }
+        assertChat(Self.workerKey, page: "agents")
+        let back = app.buttons.matching(NSPredicate(format: "identifier IN %@ OR label == %@",
+                                                   ["BackButton", "chevron.left"], "返回")).firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.tapCenter()
+        assertChat(Self.originID)
+        assertAssistantDepth(pushed: false, layout: "sidebar")
+    }
+
+    private struct WidthSwaps: Decodable { var count: Int; var rebuilt: Int }
+
     private enum WideDetail { case knowledge, linkedTodo }
 
     @MainActor private func checkDirectionChatOnIPad(layout: String, fromDetail: WideDetail? = nil) throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the wide iPad sidebar") }
         XCUIDevice.shared.orientation = .landscapeLeft
         try mockReset()
-        if fromDetail == .linkedTodo {
+        let detailURL: String?
+        if let fromDetail {
+            let path = fromDetail == .linkedTodo ? "/todos?id=todo_weather" : "/kb/people/lilei"
+            let url = hub + path
             var reply = URLComponents(string: hub + "/mock/incoming")!
             reply.queryItems = [
                 URLQueryItem(name: "mid", value: "server"),
                 URLQueryItem(name: "sid", value: Self.originID),
-                URLQueryItem(name: "text", value: "[Open the weather task](\(hub!)/todos?id=todo_weather)")
+                URLQueryItem(name: "text", value: "[Open related detail](\(url))")
             ]
             _ = try Data(contentsOf: reply.url!)
+            detailURL = url
+        } else {
+            detailURL = nil
         }
-        let knowledge = fromDetail == .knowledge ? ["-showKnowledgeEntry", "people/lilei"] : []
-        launch(Self.firstLeadOpen + ["-app.navigation", layout, "-holdChromeOpen", "YES", "-probes", "YES"] + knowledge)
+        launch(Self.firstLeadOpen + ["-app.navigation", layout, "-holdChromeOpen", "YES", "-probes", "YES"])
         pickAnotherConversation()
         let source = lead("基础设施")
         XCTAssertTrue(source.isHittable && source.frame.maxX < app.windows.firstMatch.frame.midX,
                       "the sidebar should remain beside the conversation after selecting it")
-        switch fromDetail {
-        case .knowledge:
-            let entry = app.buttons["sidebar-知识库"].firstMatch
-            XCTAssertTrue(reveal(entry))
-            entry.tap()
-            XCTAssertTrue(app.staticTexts["李雷"].firstMatch.waitForExistence(timeout: 10), "the Knowledge detail did not open")
-        case .linkedTodo:
-            let link = app.links["Open the weather task"].firstMatch
+        if let fromDetail, let detailURL {
+            let link = app.links.matching(identifier: detailURL).firstMatch
             XCTAssertTrue(link.waitForExistence(timeout: 15) && link.isHittable)
             link.tap()
-            let notes = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "主屏幕小组件、网络层补测试")).firstMatch
-            XCTAssertTrue(notes.waitForExistence(timeout: 15), "the linked to-do detail did not open")
+            let detail = fromDetail == .linkedTodo
+                ? app.textFields.matching(NSPredicate(format: "value == %@", "天气 App 发 1.3 版")).firstMatch
+                : app.staticTexts["李雷"].firstMatch
+            XCTAssertTrue(detail.waitForExistence(timeout: 15), "the linked detail did not open:\n\(app.debugDescription)")
             assertAssistantDepth(pushed: true, layout: layout)
-        case nil:
-            break
         }
         let child = fromDetail == .knowledge
         let row = directionChatRow(filed: false, child: child)
-        row.tap()
-        let back = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["chevron.left", "BackButton"])).firstMatch
-        XCTAssertTrue(back.waitForExistence(timeout: 10) && back.isHittable, "the detail column needs Back")
+        row.tapCenter()
         assertChat(child ? "macbook/a1f3c2d4-0000-4000-8000-000000000008" : Self.workerKey, page: "agents")
-        assertAssistantDepth(pushed: true, layout: layout)
+        assertAssistantDepth(pushed: false, layout: layout)
+        // The app must retain the Agent until the user goes back.
+        let back = app.buttons.matching(NSPredicate(format: "identifier IN %@ OR label == %@",
+                                                   ["BackButton", "chevron.left"], "返回")).firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10), "the detail column needs Back:\n\(app.debugDescription)")
+        assertChat(child ? "macbook/a1f3c2d4-0000-4000-8000-000000000008" : Self.workerKey, page: "agents")
         XCTAssertTrue(row.isHittable, "the sidebar should stay beside the Agent chat")
         if fromDetail == nil { shot("ipad-\(layout)-worker-chat") }
-        back.tap()
+        back.tapCenter()
         XCTAssertTrue(back.waitForNonExistence(timeout: 10))
         assertChat(Self.originID)
         assertAssistantDepth(pushed: false, layout: layout)
@@ -657,16 +702,16 @@ final class DirectionRowsUITests: XCTestCase {
         if !filed {
             let fold = app.buttons.matching(identifier: "sidebar-direction-task-toggle")
                 .matching(NSPredicate(format: "label CONTAINS %@", "天气 App 发 1.3 版")).firstMatch
-            XCTAssertTrue(reveal(fold), "the weather task's Agent fold is missing")
+            XCTAssertTrue(revealDirectionRow(fold), "the weather task's Agent fold is missing")
             fold.tapCenter()
             XCTAssertEqual(fold.value as? String, "已展开", "the weather task did not expand")
             if child {
                 let children = app.buttons.matching(identifier: "sidebar-direction-agent-toggle").firstMatch
-                XCTAssertTrue(reveal(children), "the child Agents' fold is missing")
+                XCTAssertTrue(revealDirectionRow(children), "the child Agents' fold is missing")
                 children.tapCenter()
             }
         }
-        XCTAssertTrue(reveal(row), "the direction's Agent row is missing")
+        XCTAssertTrue(revealDirectionRow(row), "the direction's Agent row is missing")
         return row
     }
 

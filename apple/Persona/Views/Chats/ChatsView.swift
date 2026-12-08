@@ -6362,7 +6362,7 @@ private struct WindowEntryProbe: UIViewRepresentable {
 }
 
 /// Where `StackStillWatcher` finds the stack from.
-private struct StackStillProbe: UIViewRepresentable {
+struct StackStillProbe: UIViewRepresentable {
     let watcher: StackStillWatcher
 
     func makeUIView(context: Context) -> UIView {

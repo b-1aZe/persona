@@ -78,8 +78,7 @@ struct ChatView: View {
     @State private var modeChanging = false
     @State private var debugImages: [ImagePayload]?
     @State private var showTodoDetail = false
-    /// A task a hub link in this chat opened (`/todos?id=…`, #2696): its detail rises like a link.
-    /// A to-do, knowledge entry or computer a link in this chat opened.
+    /// A to-do, knowledge entry or computer opened by a hub link in this chat (#2696, #9926).
     @State private var hubSheet: HubLinkSheet?
     @State private var showLink = false
     @State private var pane: SessionPane = .chat
@@ -1408,7 +1407,7 @@ struct ChatView: View {
     }
     #endif
 
-    /// Links on the wide Assistant stack share the path used by the sidebar's drill-downs.
+    /// Links on the wide Assistant stack are values so a sidebar pick can clear their details.
     private func openLinkedDetail(_ page: HubLinkSheet) {
         if taskDetailByValue, let splitPush {
             splitPush.push(page)

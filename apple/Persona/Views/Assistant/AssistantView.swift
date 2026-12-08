@@ -35,6 +35,10 @@ struct AssistantView: View {
     /// Pages pushed by value: the shell's Inbox and Machines (and what they push themselves).
     @State private var path = NavigationPath()
     #if os(iOS)
+    @State private var directionStack = StackStillWatcher()
+    @State private var directionAfterPop: (route: InboxChatRoute, conversation: SessionKey?, requestSerial: Int?, reveal: Int)?
+    #endif
+    #if os(iOS)
     /// The Sidebar layout (#6332): this page is the root of the page beside the sidebar, without a stack of its own; its
     /// pages go on that page's one path (`unifiedPath`), every place a value there, so a pick in the sidebar replaces
     /// what was over the conversation (an Agent, a page) instead of landing under it.
@@ -155,6 +159,14 @@ struct AssistantView: View {
         return nil
         #endif
     }
+
+    #if os(iOS)
+    private var splitDirectionAgent: Binding<SessionKey?> {
+        guard let unified else { return .constant(nil) }
+        @Bindable var sidebar = unified
+        return $sidebar.directionAgent
+    }
+    #endif
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -293,11 +305,21 @@ struct AssistantView: View {
         #endif
     }
 
+    /// The wide direction chat is pushed by view, outside the value path.
+    private var agentNavigationDepth: Int {
+        let depth = navPath.wrappedValue.count
+        #if os(iOS)
+        return unified?.directionAgent == nil ? depth : depth + 1
+        #else
+        return depth
+        #endif
+    }
+
     /// Nothing pushed on the page: the sidebar's drag only works here (pushed pages have their own back swipe).
     private var atRoot: Bool {
         var pushed = showKnowledge || showRoutines || showTodos || openedExtension != nil || showHealth || showRecordings
             || openedSpace != nil
-            || !navPath.wrappedValue.isEmpty
+            || agentNavigationDepth != 0
         #if DEBUG
         pushed = pushed || showAvatars
         #endif
@@ -368,6 +390,10 @@ struct AssistantView: View {
     /// The root with its top bar, the lift layer and the pages it pushes: split from `stack` for Xcode 26.0 (#5333).
     private var dressedRoot: some View {
         AnyView(rootPage)
+        #if os(iOS)
+        .pushedAgentChat(splitDirectionAgent)
+        .background { if taskDetailByValue { StackStillProbe(watcher: directionStack) } }
+        #endif
         .navigationDestination(isPresented: $showKnowledge) { KnowledgeView() }
         .navigationDestination(isPresented: $showRecordings) {
             RecordingsPage()
@@ -572,8 +598,13 @@ struct AssistantView: View {
             .onChange(of: activeFoldPlace) { _, page in
                 if !leaving { foldNav?.recordPlace(page, tree: builtTree, shown: shownTree) }
             }
-            .onChange(of: navPath.wrappedValue.count) { _, depth in
+            .onChange(of: agentNavigationDepth) { _, depth in
                 if !leaving { foldNav?.assistantPathDepthChanged(depth, tree: builtTree, shown: shownTree) }
+            }
+            .onChange(of: unified?.directionAgent) { old, key in
+                if let old, key == nil, !leaving {
+                    foldNav?.dismissDirectionAgent(old, tree: builtTree, shown: shownTree)
+                }
             }
             .onAppear { restoreFoldNavigationIfNeeded() })
     }
@@ -717,15 +748,25 @@ struct AssistantView: View {
     /// forwarding this environment value to its destination pages.
     private var inboxChatPush: ((InboxChatRoute) -> Void)? {
         guard placesByValue else { return nil }
-        return { route in
-            #if DEBUG
-            ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
-            #endif
+        return { pushAgent($0) }
+    }
+
+    private func pushAgent(_ route: InboxChatRoute, fromDirection: Bool = false) {
+        #if DEBUG
+        ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
+        #endif
+        #if os(iOS)
+        if fromDirection, embedded && widthClass == .regular, let unified {
+            unified.directionAgent = route.key
+        } else {
             navPath.wrappedValue.append(route)
-            if !leaving {
-                foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: navPath.wrappedValue.count,
-                                              tree: builtTree, shown: shownTree)
-            }
+        }
+        #else
+        navPath.wrappedValue.append(route)
+        #endif
+        if !leaving {
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: agentNavigationDepth,
+                                          fromDirection: fromDirection, tree: builtTree, shown: shownTree)
         }
     }
 
@@ -787,10 +828,7 @@ struct AssistantView: View {
                     show(place)
                 }
                 if let agent = restore.agent {
-                    navPath.wrappedValue.append(InboxChatRoute(key: agent.key, manager: agent.manager))
-                    foldNav.recordAssistantAgent(key: agent.key, manager: agent.manager,
-                                                 depth: navPath.wrappedValue.count,
-                                                 tree: builtTree, shown: shownTree)
+                    pushAgent(InboxChatRoute(key: agent.key, manager: agent.manager), fromDirection: agent.fromDirection)
                 }
             }
         }
@@ -798,28 +836,53 @@ struct AssistantView: View {
 
     /// A worker or filed Agent is a drill-down over the selected Assistant conversation.
     private func openSidebarDirectionAgent(_ key: SessionKey) {
-        let chat = inboxChatPush.map { push in
-            { (route: InboxChatRoute) in
-                if atRoot && unified?.atRoot != false {
-                    push(route)
-                } else {
-                    // A wide sidebar stays visible beside other details. Bring the conversation forward first,
-                    // so this push cannot land underneath a detail presented by view.
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        leavePlace()
-                        backToRoot()
-                        push(route)
-                    }
+        let chat: ((InboxChatRoute) -> Void)? = placesByValue ? { route in
+            var transaction = Transaction()
+            let replacingDetail = !atRoot || unified?.atRoot == false
+            if replacingDetail {
+                // Replace the detail over the selected conversation before opening the chat.
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    leavePlace()
+                    backToRoot()
                 }
             }
-        }
+            #if os(iOS)
+            if taskDetailByValue, replacingDetail || directionAfterPop != nil {
+                pushDirectionAfterPop(route)
+                return
+            }
+            #endif
+            if replacingDetail {
+                withTransaction(transaction) { pushAgent(route, fromDirection: true) }
+            } else {
+                pushAgent(route, fromDirection: true)
+            }
+        } : nil
         underDrawer {
             openTodoAgentChat(key, in: model, push: conversationAgentPush(chat))
         }
         if activeDrawer.isOut { activeDrawer.close() }
     }
+
+    #if os(iOS)
+    /// Apply the latest direction pick after the old detail has popped (#1941).
+    private func pushDirectionAfterPop(_ route: InboxChatRoute) {
+        let waiting = directionAfterPop != nil
+        directionAfterPop = (route, current, request?.serial, model.assistantReveal)
+        guard !waiting else { return }
+        DispatchQueue.main.async {
+            directionStack.whenStill {
+                guard let pending = directionAfterPop else { return }
+                directionAfterPop = nil
+                guard !leaving, current == pending.conversation, request?.serial == pending.requestSerial,
+                      model.assistantReveal == pending.reveal,
+                      atRoot, unified?.atRoot == true else { return }
+                pushAgent(pending.route, fromDirection: true)
+            }
+        }
+    }
+    #endif
 
     /// A page the shell asked for (the drawer, the home page): from the conversation's root, so back comes to it. A place
     /// comes back as it was left, the place in front is kept for coming back to it, and the place already in front goes
