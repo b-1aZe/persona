@@ -83,12 +83,13 @@ one, is more specific).
   a task whose agent reported to the supervisor after the plan last changed shows only the report.
 - **Web**: the task card has a line "3/5 · current" under the step (`data-plan-line`, `lib/plan.ts`) unless a newer
   `supervision.progress` stands; an agent row (sidebar, Agents page) has the same line while the agent works or items
-  are left. iOS and Android follow separately. In the chat, the plan card and pill (#5156, #29276) draw the plan the
+  are left. In the chat, the plan card and pill (#5156, #29276) draw the plan the
   hub sends with each plan call that changed it (`plan_snapshot`, below); the web folds no calls itself. An exchange's
   card sits at its latest call that changed the plan, and the plan draws a card or the pill only with two or more items.
   The newest such call decides the pill: a plan of fewer than two items is no plan, and an older one does not come
-  back. From an older node (no snapshot) a task call stays a row and draws no card, and the pill shows `Session.plan`;
-  a `TodoWrite` draws its own list as before. The iOS chat still draws only a `TodoWrite`'s list (#29276).
+  back. The iPhone and iPad chat use the same snapshots and counts in the work card, composer pill and plan sheet
+  (#29276). From an older node (no snapshot) a task call stays a row and draws no card, and the pill shows `Session.plan`;
+  a `TodoWrite` draws its own list as before.
 - **Snapshot per call** (#29553, `proto.PlanSnapshot`, `schema/wire/plan-snapshot.schema.json`): `Meta.trackPlan`
   returns the plan as each successful plan call's result left it, and the parser puts it on that result as
   `Item.PlanSnapshot` (`plan_snapshot`): every item (at most 100, each text at most 400 characters), and `done`, `total`
