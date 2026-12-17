@@ -2,6 +2,8 @@ import { useLayoutEffect, useState, type RefObject } from "react";
 import { matchesQueuedEntry } from "./queue-match";
 import type { Session } from "../../lib/types";
 
+export { matchesQueuedEntry };
+
 export interface QueueEntry {
   id: string;
   raw: string;
@@ -11,6 +13,10 @@ export interface QueueEntry {
 export interface QueueCandidate extends QueueEntry {
   /** Own queue at dispatch. Undefined while waiting behind another POST. */
   before?: string[];
+}
+
+function matches(raw: string, local: QueueCandidate): boolean {
+  return matchesQueuedEntry(raw, local);
 }
 
 interface QueueEdit {
@@ -65,7 +71,7 @@ function reconcile(previous: QueueSnapshot, source: string[] | undefined, own: n
     const occurrence = rawRows.slice(0, index + 1).filter((text) => text === raw).length;
     const eligible = (p: QueueCandidate) => occurrence > p.before!.filter((text) => text === raw).length;
     const match = candidates.findIndex((p) => eligible(p) && p.raw === raw && (raw || p.images?.length));
-    const i = match !== -1 ? match : candidates.findIndex((p) => eligible(p) && matchesQueuedEntry(raw, p));
+    const i = match !== -1 ? match : candidates.findIndex((p) => eligible(p) && matches(raw, p));
     if (i === -1) return retained ?? { id: `server:${next++}`, raw };
     const [local] = candidates.splice(i, 1);
     accepted.push(local.id);

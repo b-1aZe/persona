@@ -1,4 +1,5 @@
-// The outbox and queue handoff need the same matching rules before QueuePanel loads.
+// Whether a queued row is a message this browser sent: the only part of the queue's bookkeeping (queue-entries.ts) the
+// chat's first screen needs, for the pending bubbles (OutboxBubbles, queue-handoff).
 import { parseQueued } from "../../lib/queue";
 import type { QueueEntry } from "./queue-entries";
 
