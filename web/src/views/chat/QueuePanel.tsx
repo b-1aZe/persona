@@ -603,7 +603,7 @@ function QueuePanelBody({
       mid={session.machine_id}
       sid={session.session_id}
       cwd={session.cwd}
-      waiting={row.i < 0 && !row.queued && !sentNow.has(row.id)}
+      waiting={!row.queued && !sentNow.has(row.id)}
       editable={editable && !sentNow.has(row.id)}
       movable={editable && own > 1 && row.i >= 0 && !sentNow.has(row.id)}
       takesNow={takesNow && canSend(row)}
@@ -1141,6 +1141,7 @@ function QueueRow({
     else el.removeAttribute("title");
   };
   const buttons = (editable ? 2 : 0) + (takesNow ? 1 : 0);
+  const spacer = <span aria-hidden className="size-5 shrink-0" />;
   const alwaysShowSendNow = primary && takesNow;
   const editButtons = editable && (
     <>
@@ -1163,8 +1164,8 @@ function QueueRow({
         dragging && "relative z-10 bg-hover",
       )}
     >
-      {waiting ? (
-        <QueueSendStatus mid={mid} sid={sid} id={row.id} getSendFeedback={getSendFeedback} offline={offline} />
+      {row.i < 0 ? (
+        waiting ? <QueueSendStatus mid={mid} sid={sid} id={row.id} getSendFeedback={getSendFeedback} offline={offline} /> : spacer
       ) : movable ? (
         <button
           ref={handleRef}
@@ -1182,9 +1183,7 @@ function QueueRow({
         >
           <Icon name="grip" size={12} />
         </button>
-      ) : (
-        <span aria-hidden className="size-5 shrink-0" />
-      )}
+      ) : spacer}
       {review && (
         <span className="shrink-0 rounded-chip bg-ink/[0.05] px-1.5 text-submeta font-medium text-ink-2" title={t("chat-queuepanel.unconfirmed_tip")}>
           {review}
