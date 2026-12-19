@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,8 +56,86 @@ func (d *memoryKBDoc) UpdateBook(context.Context, kbdoc.DomainID, kbdoc.BookPatc
 func (d *memoryKBDoc) PutAsset(context.Context, kbdoc.DomainID, kbdoc.AssetPut) (kbdoc.AssetRef, error) {
 	return kbdoc.AssetRef{}, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "memory kb put asset is not used"}
 }
-func (d *memoryKBDoc) GetAsset(context.Context, kbdoc.DomainID, kbdoc.AssetID, int64, int64) (kbdoc.AssetChunk, error) {
-	return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "memory kb get asset is not used"}
+func (d *memoryKBDoc) GetAsset(_ context.Context, id kbdoc.DomainID, assetID kbdoc.AssetID, offset, max int64) (kbdoc.AssetChunk, error) {
+	e := d.e
+	rid := rw.ID(id)
+	if e.Tombstoned(rid) {
+		return kbdoc.AssetChunk{}, rw.ErrRecordingDeleted
+	}
+	if _, ok := e.Recording(rid); !ok {
+		return kbdoc.AssetChunk{}, kbwire.ErrNotFound
+	}
+	kind, n, ok := parseMemoryLegacyAsset(string(assetID))
+	if !ok {
+		return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "id", Message: "unknown asset id"}
+	}
+	var (
+		mime string
+		data []byte
+	)
+	switch kind {
+	case "photo":
+		b, _ := e.memPhotoBook(rid)
+		i := b.Index(n)
+		if i < 0 {
+			return kbdoc.AssetChunk{}, rw.ErrPhotoNotFound
+		}
+		p := b.Photos[i]
+		raw, err := os.ReadFile(filepath.Join(e.Path(rid, rw.DirAttachments), p.FileName()))
+		if err != nil {
+			return kbdoc.AssetChunk{}, rw.ErrPhotoNotFound
+		}
+		mime, data = p.Mime, raw
+	case "artifact":
+		b, _ := e.memArtifactBook(rid)
+		i := b.Index(n)
+		if i < 0 {
+			return kbdoc.AssetChunk{}, rw.ErrArtifactNotFound
+		}
+		a := b.Artifacts[i]
+		raw, err := os.ReadFile(filepath.Join(e.Path(rid, rw.DirAttachments), a.FileName()))
+		if err != nil {
+			return kbdoc.AssetChunk{}, rw.ErrArtifactNotFound
+		}
+		mime, data = a.Mime, raw
+	default:
+		return kbdoc.AssetChunk{}, kbwire.ErrNotFound
+	}
+	if offset < 0 || max <= 0 {
+		return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "offset", Message: "invalid range"}
+	}
+	if offset > int64(len(data)) {
+		return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "offset", Message: "beyond end"}
+	}
+	end := offset + max
+	if end > int64(len(data)) {
+		end = int64(len(data))
+	}
+	chunk := kbdoc.AssetChunk{
+		Ref:  kbdoc.AssetRef{ID: assetID, Kind: kbdoc.AssetImage, MIME: mime, Bytes: int64(len(data))},
+		Data: data[offset:end],
+	}
+	if end < int64(len(data)) {
+		chunk.Next, chunk.HasMore = end, true
+	}
+	return chunk, nil
+}
+
+// parseMemoryLegacyAsset mirrors the Core's reserved photo-<n>/artifact-<n>
+// asset ids for the in-memory test double.
+func parseMemoryLegacyAsset(s string) (kind string, n int, ok bool) {
+	for _, prefix := range []string{"photo-", "artifact-"} {
+		if !strings.HasPrefix(s, prefix) {
+			continue
+		}
+		rest := s[len(prefix):]
+		v, err := strconv.Atoi(rest)
+		if err != nil || v < 0 {
+			return "", 0, false
+		}
+		return strings.TrimSuffix(prefix, "-"), v, true
+	}
+	return "", 0, false
 }
 func (d *memoryKBDoc) List(context.Context, kbdoc.ListQuery) (kbdoc.ListPage, error) {
 	return kbdoc.ListPage{}, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "memory kb list is not used"}
@@ -82,7 +161,7 @@ func (d *memoryKBDoc) ReadSnapshot(_ context.Context, id kbdoc.DomainID, kinds .
 	}
 	for _, kind := range kinds {
 		if f, ok := partFile[kind]; ok {
-			if raw, _ := e.RecordingFile(rid, f); raw != nil {
+			if raw, _ := e.recordingFile(rid, f); raw != nil {
 				snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw})
 			}
 		}
@@ -95,11 +174,67 @@ func (d *memoryKBDoc) ReadSnapshot(_ context.Context, id kbdoc.DomainID, kinds .
 		{kbdoc.BookArtifacts, rw.File("artifacts.json")},
 		{kbdoc.BookMeeting, rw.FileMeeting},
 	} {
-		if raw, _ := e.RecordingFile(rid, b.file); raw != nil {
+		if raw, _ := e.recordingFile(rid, b.file); raw != nil {
 			snap.Books = append(snap.Books, kbdoc.BookPatch{Book: b.book, Data: raw})
 		}
 	}
 	return snap, nil
+}
+
+// ReadPart is the selective single-part read the writers now use. It reads only
+// the requested file and reports a missing domain/part as not-found, matching the
+// Core's ReadPart contract.
+func (d *memoryKBDoc) ReadPart(_ context.Context, id kbdoc.DomainID, kind kbdoc.DocKind) (kbdoc.DocPart, error) {
+	e := d.e
+	rid := rw.ID(id)
+	if e.Tombstoned(rid) {
+		return kbdoc.DocPart{}, &kbdoc.Error{Code: kbdoc.CodeNotFound, Message: "domain was deleted"}
+	}
+	if _, ok := e.Recording(rid); !ok {
+		return kbdoc.DocPart{}, &kbdoc.Error{Code: kbdoc.CodeNotFound, Message: "no such domain"}
+	}
+	file := map[kbdoc.DocKind]rw.File{
+		kbdoc.DocMeta:       rw.FileMeta,
+		kbdoc.DocSegments:   rw.FileSegments,
+		kbdoc.DocTranscript: rw.FileTranscript,
+		kbdoc.DocSummary:    rw.FileSummary,
+		kbdoc.DocMinutes:    rw.FileMinutes,
+		kbdoc.DocRecap:      rw.FileRecap,
+		kbdoc.DocMeeting:    rw.FileMeeting,
+	}[kind]
+	if file == "" {
+		return kbdoc.DocPart{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "kind"}
+	}
+	raw, _ := e.recordingFile(rid, file)
+	if raw == nil {
+		return kbdoc.DocPart{}, &kbdoc.Error{Code: kbdoc.CodeNotFound, Field: "part"}
+	}
+	return kbdoc.DocPart{Kind: kind, Content: raw}, nil
+}
+
+// ReadBook is the selective single-book read; it opens only the requested book.
+func (d *memoryKBDoc) ReadBook(_ context.Context, id kbdoc.DomainID, book kbdoc.BookName) (kbdoc.BookPatch, error) {
+	e := d.e
+	rid := rw.ID(id)
+	if e.Tombstoned(rid) {
+		return kbdoc.BookPatch{}, &kbdoc.Error{Code: kbdoc.CodeNotFound, Message: "domain was deleted"}
+	}
+	if _, ok := e.Recording(rid); !ok {
+		return kbdoc.BookPatch{}, &kbdoc.Error{Code: kbdoc.CodeNotFound, Message: "no such domain"}
+	}
+	file := map[kbdoc.BookName]rw.File{
+		kbdoc.BookPhotos:    rw.File("photos.json"),
+		kbdoc.BookArtifacts: rw.File("artifacts.json"),
+		kbdoc.BookMeeting:   rw.FileMeeting,
+	}[book]
+	if file == "" {
+		return kbdoc.BookPatch{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "book"}
+	}
+	raw, _ := e.recordingFile(rid, file)
+	if raw == nil {
+		return kbdoc.BookPatch{}, &kbdoc.Error{Code: kbdoc.CodeNotFound, Field: "book"}
+	}
+	return kbdoc.BookPatch{Book: book, Data: raw}, nil
 }
 func (e *memoryKB) ReadOnly() bool { return e.ro }
 func (e *memoryKB) Locks() rw.Locks {
@@ -141,7 +276,7 @@ func (e *memoryKB) put(id rw.ID, f rw.File, v any) error {
 	return e.WriteFile(e.Path(id, f), raw)
 }
 
-func (e *memoryKB) RecordingFile(id rw.ID, f rw.File) ([]byte, error) {
+func (e *memoryKB) recordingFile(id rw.ID, f rw.File) ([]byte, error) {
 	d := &e.s.data
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -149,7 +284,7 @@ func (e *memoryKB) RecordingFile(id rw.ID, f rw.File) ([]byte, error) {
 }
 
 func (e *memoryKB) read(id rw.ID, f rw.File, v any) error {
-	raw, _ := e.RecordingFile(id, f)
+	raw, _ := e.recordingFile(id, f)
 	if raw == nil {
 		return nil
 	}
@@ -210,10 +345,13 @@ func (e *memoryKB) Recordings() []*rw.Recording {
 	return out
 }
 
-func (e *memoryKB) RecordingSnapshot(id rw.ID) (rw.Files, error) {
+// recordingSnapshot is the in-memory stand-in for the Core's committed-file
+// snapshot, kept as a test-only helper for RecordSnapshot; it is no longer part
+// of recordingwire.Reader (the writers read the selective KBDoc parts instead).
+func (e *memoryKB) recordingSnapshot(id rw.ID) (rw.Files, error) {
 	out := rw.Files{}
 	for _, f := range []rw.File{rw.FileMeta, rw.FileSegments, rw.FileMinutes, rw.FileSummary} {
-		if raw, _ := e.RecordingFile(id, f); raw != nil {
+		if raw, _ := e.recordingFile(id, f); raw != nil {
 			out[f] = raw
 		}
 	}
@@ -223,7 +361,7 @@ func (e *memoryKB) RecordingSnapshot(id rw.ID) (rw.Files, error) {
 func (e *memoryKB) RecordSnapshot(id rw.ID) (rw.Files, *rw.Meeting, rw.HubTranscript, error) {
 	e.s.data.files.RLock()
 	defer e.s.data.files.RUnlock()
-	files, _ := e.RecordingSnapshot(id)
+	files, _ := e.recordingSnapshot(id)
 	var m *rw.Meeting
 	if err := e.read(id, rw.FileMeeting, &m); err != nil {
 		return nil, nil, rw.HubTranscript{}, err
@@ -239,14 +377,6 @@ func (e *memoryKB) HubTranscriptLocked(id rw.ID) (h rw.HubTranscript, err error)
 
 func (e *memoryKB) HubTranscript(id string) (rw.HubTranscript, error) {
 	return e.HubTranscriptLocked(rw.ID(id))
-}
-
-func (e *memoryKB) RecordingSegments(id rw.ID) []kbwire.RecordingSegment {
-	segs, err := writersOf(e).RecordOf(string(id))
-	if err != nil {
-		e.s.t.Errorf("RecordOf: %v", err)
-	}
-	return segs
 }
 
 func (e *memoryKB) UpdateMeetingLocked(id rw.ID, fn func(*rw.Meeting, rw.Recording) error) (rw.Meeting, []rw.MeetingPart, error) {
@@ -380,45 +510,6 @@ func (e *memoryKB) PutPhotoBook(id rw.ID, b *rw.PhotoBook, _ time.Time, _ *time.
 	return e.put(id, "photos.json", b)
 }
 
-// Only the real store maintains a search index.
-func (e *memoryKB) PutPhotoText(rw.ID, *rw.PhotoBook, time.Time, *time.Location) (bool, error) {
-	return false, nil
-}
-
-func (e *memoryKB) BumpPhotosRev(id rw.ID, _ time.Time) error {
-	b, err := e.memPhotoBook(id)
-	if err != nil {
-		return err
-	}
-	b.Rev++
-	return e.put(id, "photos.json", b)
-}
-
-func (e *memoryKB) PhotoTexts(raw string) []rw.PhotoText {
-	b, _ := e.memPhotoBook(rw.ID(raw))
-	var out []rw.PhotoText
-	for _, p := range b.Photos {
-		out = append(out, p.Words())
-	}
-	return out
-}
-
-func (e *memoryKB) PhotoWords(p rw.PhotoText, _ bool) string {
-	return strings.Join(slices.DeleteFunc([]string{p.Caption, p.Text, p.Note}, func(s string) bool { return s == "" }), " · ")
-}
-
-func (e *memoryKB) PhotoImage(raw string, n int) (string, []byte, error) {
-	id := rw.ID(raw)
-	b, _ := e.memPhotoBook(id)
-	i := b.Index(n)
-	if i < 0 {
-		return "", nil, rw.ErrPhotoNotFound
-	}
-	p := b.Photos[i]
-	data, err := os.ReadFile(filepath.Join(e.Path(id, rw.DirAttachments), p.FileName()))
-	return p.Mime, data, err
-}
-
 func (e *memoryKB) memArtifactBook(id rw.ID) (rw.ArtifactBook, error) {
 	b := rw.ArtifactBook{Next: 1}
 	err := e.read(id, "artifacts.json", &b)
@@ -427,18 +518,6 @@ func (e *memoryKB) memArtifactBook(id rw.ID) (rw.ArtifactBook, error) {
 
 func (e *memoryKB) PutArtifactBook(id rw.ID, b *rw.ArtifactBook, _ time.Time, _ *time.Location) error {
 	return e.put(id, "artifacts.json", b)
-}
-
-func (e *memoryKB) ArtifactImage(raw string, n int) (string, []byte, error) {
-	id := rw.ID(raw)
-	b, _ := e.memArtifactBook(id)
-	i := b.Index(n)
-	if i < 0 {
-		return "", nil, kbwire.ErrNotFound
-	}
-	a := b.Artifacts[i]
-	data, err := os.ReadFile(filepath.Join(e.Path(id, rw.DirAttachments), a.FileName()))
-	return a.Mime, data, err
 }
 
 func (e *memoryKB) FilterMeetingDocument(content string, _ ...string) (string, bool) {
@@ -455,18 +534,17 @@ func (e *memoryKB) Model(rw.Purpose) rw.Model {
 	return e.s.meetingModel
 }
 
-func (e *memoryKB) TranscriptionReady() bool                  { return e.s.transcriptionReady() }
-func (e *memoryKB) RecordingName(r *rw.Recording) string      { return r.Title }
-func (e *memoryKB) ReadDayRecap(string) (*rw.DayRecap, error) { return nil, kbwire.ErrNotFound }
-func (e *memoryKB) HasModel() bool                            { return true }
-func (e *memoryKB) EarlierMeetings() bool                     { return false }
-func (e *memoryKB) AudioDays() int                            { return 14 }
-func (e *memoryKB) RecordingDays() int                        { return 14 }
-func (e *memoryKB) Zone() *time.Location                      { return time.Local }
-func (e *memoryKB) Now() time.Time                            { return time.Now() }
-func (e *memoryKB) DayRecapClock() (rw.Clock, bool)           { return rw.Clock{}, false }
-func (e *memoryKB) OutputLang(*rw.Recording) rw.Language      { return "en" }
-func (e *memoryKB) WritingOwner(rw.Language) rw.Owner         { return rw.Owner{} }
+func (e *memoryKB) TranscriptionReady() bool             { return e.s.transcriptionReady() }
+func (e *memoryKB) RecordingName(r *rw.Recording) string { return r.Title }
+func (e *memoryKB) HasModel() bool                       { return true }
+func (e *memoryKB) EarlierMeetings() bool                { return false }
+func (e *memoryKB) AudioDays() int                       { return 14 }
+func (e *memoryKB) RecordingDays() int                   { return 14 }
+func (e *memoryKB) Zone() *time.Location                 { return time.Local }
+func (e *memoryKB) Now() time.Time                       { return time.Now() }
+func (e *memoryKB) DayRecapClock() (rw.Clock, bool)      { return rw.Clock{}, false }
+func (e *memoryKB) OutputLang(*rw.Recording) rw.Language { return "en" }
+func (e *memoryKB) WritingOwner(rw.Language) rw.Owner    { return rw.Owner{} }
 func (e *memoryKB) DayAudioDeadlineLocked(id rw.ID) (time.Time, error) {
 	raw, err := os.ReadFile(filepath.Join(e.s.kbDir, rw.KindRecording, string(id),
 		string(rw.DirAttachments), rw.DirAudio, rw.DayAudioDeadlineFile))
@@ -540,12 +618,11 @@ func (e *memoryKB) SealDayAudioState(id rw.ID, now time.Time) ([][2]float64, rw.
 	return index.Spans, rw.AudioStagingMeta{UploadComplete: true, SealedAt: index.SealedAt, Until: due}, changed, nil
 }
 
-func (e *memoryKB) Logf(f string, a ...any)                                          { e.s.Logf(f, a...) }
-func (e *memoryKB) Index(rw.IndexEntry)                                              {}
-func (e *memoryKB) Notify(rw.ID, rw.Change)                                          {}
-func (e *memoryKB) PurgeSearch()                                                     {}
-func (e *memoryKB) RecoverRecording(rw.ID) error                                     { return nil }
-func (e *memoryKB) Deferred(ctx context.Context, _ error) bool                       { return ctx.Err() != nil }
-func (e *memoryKB) RenderTranscript(*rw.Recording, []kbwire.RecordingSegment) string { return "" }
-func (e *memoryKB) CalendarItems(rw.CalendarKind) []rw.CalendarItem                  { return nil }
-func (e *memoryKB) SpeakerTurnsLocked(rw.ID) (*rw.SpeakerTurnsFile, error)           { return nil, nil }
+func (e *memoryKB) Logf(f string, a ...any)                                { e.s.Logf(f, a...) }
+func (e *memoryKB) Index(rw.IndexEntry)                                    {}
+func (e *memoryKB) Notify(rw.ID, rw.Change)                                {}
+func (e *memoryKB) PurgeSearch()                                           {}
+func (e *memoryKB) RecoverRecording(rw.ID) error                           { return nil }
+func (e *memoryKB) Deferred(ctx context.Context, _ error) bool             { return ctx.Err() != nil }
+func (e *memoryKB) CalendarItems(rw.CalendarKind) []rw.CalendarItem        { return nil }
+func (e *memoryKB) SpeakerTurnsLocked(rw.ID) (*rw.SpeakerTurnsFile, error) { return nil, nil }
