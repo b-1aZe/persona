@@ -80,6 +80,20 @@ struct InboxEventsTests {
         #expect(suggestion.replyPublisher == nil)
     }
 
+    @Test func watchAttributesOnlyTheMirroredReply() throws {
+        var item = try Self.item(#"""
+        {\#(Self.base),"agent":{"state":"drafted","draft":"OK"},
+         "suggestion":{"version":1,"kind":"reply","text":"OK","published_by_extension":" notes "}}
+        """#)
+        let draft = try #require(item.agentDraft)
+        #expect(WatchInboxText.replyPublisher(for: draft, in: item) == "notes")
+        #expect(WatchInboxText.replyPublisher(for: "New draft", in: item) == nil)
+        item.suggestion?.publishedByExtension = nil
+        #expect(WatchInboxText.replyPublisher(for: draft, in: item) == nil)
+        item.suggestion = nil
+        #expect(WatchInboxText.replyPublisher(for: draft, in: item) == nil)
+    }
+
     @Test(arguments: [DynamicTypeSize.large, .xxxLarge])
     func replyCardLimitsAttributionToOneLine(size: DynamicTypeSize) throws {
         let item = try Self.item(#"{\#(Self.base),"suggestion":{"version":1,"kind":"reply","text":"OK"}}"#)
