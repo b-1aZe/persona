@@ -233,9 +233,11 @@ describe("ChatView scroll FSM regression guards", () => {
   const expectCurrentSectionsWatched = () => {
     const sections = [...host.querySelectorAll("section[data-segment]")];
     expect(sections.length).toBeGreaterThan(0);
-    const watched = watchedSections();
-    expect(watched).toHaveLength(sections.length);
-    for (const section of sections) expect(watched).toContain(section);
+    // The height preview also observes flow rows. Check the observer shared with the scroller.
+    const sc = host.querySelector("[data-chat-scroll]")!;
+    const targets = state.resizeTargets.find((set) => set.has(sc) && set.has(sc.firstElementChild!))!;
+    for (const section of sections) expect(targets.has(section)).toBe(true);
+    expect(new Set(watchedSections()).size).toBe(sections.length);
   };
 
   it("releases short transcript sections on repeated exits before the first resize delivery", () => {

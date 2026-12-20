@@ -9,7 +9,7 @@ import { taskInConversation } from "../../../lib/task-cards";
 import { byTime } from "../../../lib/times";
 import { decisionLaterKey } from "../../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../../lib/prompt-cache";
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError, errorText, sessionPath } from "../../../lib/api";
 import type { TextAnchor } from "../../../lib/comments";
@@ -227,6 +227,7 @@ import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-r
 import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptRows";
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "../../chat/virtual/types";
 import { useWidthBucket } from "../../chat/virtual/useWidthBucket";
+import { useFlowRowHeights } from "../../chat/virtual/use-flow-row-heights";
 import { chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward";
 import { pickParts } from "../../chat/picking-parts";
@@ -352,7 +353,14 @@ export const VIRTUAL_TRANSCRIPT_MIN_ROWS = 24;
 
 /** Transcript rows in normal flex flow: short conversations, and the fallback shown for the frame the virtualizer chunk
  *  is loading. */
-function TranscriptRowsFlow({ rows }: { rows: readonly VirtualTranscriptRow[] }) {
+function TranscriptRowsFlow({ rows, scrollEl, preview, virtualRef }: {
+  rows: readonly VirtualTranscriptRow[];
+  scrollEl: HTMLElement | null;
+  preview: { heights: Map<string, number> };
+  virtualRef: RefObject<VirtualTranscriptController | null>;
+}) {
+  // Suspense can replace the preview without rendering ActiveChatView again.
+  useFlowRowHeights(scrollEl, preview.heights, virtualRef);
   return (
     <>
       {rows.map((row) => (
@@ -4516,14 +4524,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [setScrollTop]);
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
-  useLayoutEffect(() => {
-    if (!scrollEl || virtualRef.current) return;
-    preview.heights.clear();
-    for (const wrapper of scrollEl.querySelectorAll<HTMLElement>("[data-flow-row]")) {
-      const height = wrapper.firstElementChild?.getBoundingClientRect().height;
-      if (height && height > 0) preview.heights.set(wrapper.dataset.flowRow!, height);
-    }
-  });
   // as cindy's: gone once every step is done or a later message of the user's started another turn
   const planPill = plan && planOut && !plan.superseded && !planClosed && plan.done < plan.total ? (
     <Suspense key={plan.id} fallback={null}>
@@ -5428,8 +5428,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   manualBoundaryRowIndexRef.current = manualBoundaryRowKey
                     ? transcriptRows.findIndex((row) => row.key === manualBoundaryRowKey)
                     : -1;
+                  const flow = { scrollEl, preview, virtualRef };
                   return transcriptRows.length >= VIRTUAL_TRANSCRIPT_MIN_ROWS ? (
-                    <Suspense fallback={<ChatContext.Provider value={{ ...ctx, preparingWindow: true }}><TranscriptRowsFlow rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
+                    <Suspense fallback={<ChatContext.Provider value={{ ...ctx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
                       <VirtualTranscriptRows
                         rows={transcriptRows}
                         scroller={scrollEl}
@@ -5444,7 +5445,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                       />
                     </Suspense>
                   ) : (
-                    <TranscriptRowsFlow rows={transcriptRows} />
+                    <TranscriptRowsFlow {...flow} rows={transcriptRows} />
                   );
                 })()}
               </SessionAwaitingProvider>
