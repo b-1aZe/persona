@@ -4519,9 +4519,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (height && height > 0) preview.heights.set(wrapper.dataset.flowRow!, height);
     }
   });
+  const stopWatchingFlow = useCallback(() => {
+    for (const stop of flowWatched.current.values()) stop();
+    flowWatched.current.clear();
+  }, []);
+  // The last sections get no later render to prune them when the scroller goes away.
+  useLayoutEffect(() => stopWatchingFlow, [scrollEl, stopWatchingFlow]);
   useLayoutEffect(() => {
     const sc = scrollEl;
-    if (!sc || virtualRef.current) return;
+    if (!sc || virtualRef.current) return stopWatchingFlow();
     const ro = sizes();
     for (const section of sc.querySelectorAll<HTMLElement>("section[data-segment]")) {
       if (section.closest("[data-virtual-row]") || flowWatched.current.has(section)) continue;
@@ -4536,11 +4542,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         flowWatched.current.delete(section);
       }
     }
-  });
-  useLayoutEffect(() => {
-    if (!virtualRef.current) return;
-    for (const stop of flowWatched.current.values()) stop();
-    flowWatched.current.clear();
   });
   // as cindy's: gone once every step is done or a later message of the user's started another turn
   const planPill = plan && planOut && !plan.superseded && !planClosed && plan.done < plan.total ? (
