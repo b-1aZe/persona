@@ -2,7 +2,7 @@
 // Regression suite covering ChatView's single-owner scroll FSM, jump-to-latest under streaming,
 // deferred window mount suppression, scrollbar hit-testing & blur guards, suppressAutoEarlier,
 // and one-shot ?at= lifecycle across locales.
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, initI18n, type Lang } from "../../i18n";
@@ -259,6 +259,16 @@ describe("ChatView scroll FSM regression guards", () => {
     expect(watchedSections()).toHaveLength(0);
   });
 
+  it("restores section and scroller observations after Strict Mode replays mount effects", () => {
+    setupOpened();
+    act(() => root.render(<StrictMode><ChatView mid="mac" sid="s1" inPage /></StrictMode>));
+    expectCurrentSectionsWatched();
+    const sc = host.querySelector("[data-chat-scroll]")!;
+    expect(state.resizeTargets.some((targets) => targets.has(sc) && targets.has(sc.firstElementChild!))).toBe(true);
+    act(() => root.render(null));
+    expect(watchedSections()).toHaveLength(0);
+  });
+
   it("completes toEnd() monotonically without pinEnd vs glide thrashing or loadEarlier calls while streaming", async () => {
     const loadEarlier = vi.fn(async () => undefined);
     const sc = setupOpened({ hasMore: true, loadEarlier });
@@ -307,7 +317,10 @@ describe("ChatView scroll FSM regression guards", () => {
     ]).flat();
     size = { scrollHeight: 24_000, clientHeight: 800, clientWidth: 1424, offsetWidth: 1440 };
     const sc = setupOpened({ items: longItems });
+    expectCurrentSectionsWatched();
     await act(async () => { await vi.dynamicImportSettled(); });
+    expect(watchedSections()).toHaveLength(0);
+    expect(state.resizeTargets.some((targets) => targets.has(sc) && targets.has(sc.firstElementChild!))).toBe(true);
 
     const mountedRows = () => [...sc.querySelectorAll<HTMLElement>("[data-virtual-row]")].map((el) => el.dataset.line);
     expect(sc.querySelectorAll("[data-segment-placeholder]")).toHaveLength(0);

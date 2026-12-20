@@ -2255,6 +2255,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (!scroller.current) return;
       compensate(segmentChanges(entries, heights.current));
     })), [compensate]);
+  // A flow section can disappear without another ChatView render when the virtualizer
+  // replaces its loading preview. Let React release the observation with the section.
+  const watchSegment = useCallback((section: HTMLElement | null) => {
+    if (!section || section.closest("[data-virtual-row]")) return;
+    const ro = sizes();
+    const h = section.getBoundingClientRect().height;
+    if (h > 0) heights.current.set(section, h);
+    ro.observe(section);
+    return () => ro.unobserve(section);
+  }, [sizes]);
   useEffect(() => {
     const view = scroller.current;
     const el = view?.firstElementChild;
@@ -3952,8 +3962,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(chromePlacements.showRunningStatusBar && session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
-    [tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
+    () => ({ watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
+    [watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──
@@ -4504,11 +4514,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (sc) setScrollTop(sc, top);
   }, [setScrollTop]);
-  // Short transcripts draw in normal flow and never fetch the virtualizer chunk; watch each mounted exchange's own
-  // box so delayed content (opened folds, pictures, attachments) still moves the view by the change above its top
-  // before paint, as VirtualTranscriptRows does for windowed rows. Windowed rows are not watched here (no double
-  // compensation).
-  const flowWatched = useRef(new Map<HTMLElement, () => void>());
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
   useLayoutEffect(() => {
@@ -4517,30 +4522,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     for (const wrapper of scrollEl.querySelectorAll<HTMLElement>("[data-flow-row]")) {
       const height = wrapper.firstElementChild?.getBoundingClientRect().height;
       if (height && height > 0) preview.heights.set(wrapper.dataset.flowRow!, height);
-    }
-  });
-  const stopWatchingFlow = useCallback(() => {
-    for (const stop of flowWatched.current.values()) stop();
-    flowWatched.current.clear();
-  }, []);
-  // The last sections get no later render to prune them when the scroller goes away.
-  useLayoutEffect(() => stopWatchingFlow, [scrollEl, stopWatchingFlow]);
-  useLayoutEffect(() => {
-    const sc = scrollEl;
-    if (!sc || virtualRef.current) return stopWatchingFlow();
-    const ro = sizes();
-    for (const section of sc.querySelectorAll<HTMLElement>("section[data-segment]")) {
-      if (section.closest("[data-virtual-row]") || flowWatched.current.has(section)) continue;
-      const h = section.getBoundingClientRect().height;
-      if (h > 0) heights.current.set(section, h);
-      ro.observe(section);
-      flowWatched.current.set(section, () => ro.unobserve(section));
-    }
-    for (const [section, stop] of flowWatched.current) {
-      if (!section.isConnected) {
-        stop();
-        flowWatched.current.delete(section);
-      }
     }
   });
   // as cindy's: gone once every step is done or a later message of the user's started another turn
