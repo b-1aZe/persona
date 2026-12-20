@@ -264,8 +264,10 @@ describe("ChatView scroll FSM regression guards", () => {
     act(() => root.render(<StrictMode><ChatView mid="mac" sid="s1" inPage /></StrictMode>));
     expectCurrentSectionsWatched();
     const sc = host.querySelector("[data-chat-scroll]")!;
-    expect(state.resizeTargets.some((targets) => targets.has(sc) && targets.has(sc.firstElementChild!))).toBe(true);
+    const content = sc.firstElementChild!;
+    expect(state.resizeTargets.some((targets) => targets.has(sc) && targets.has(content))).toBe(true);
     act(() => root.render(null));
+    expect(state.resizeTargets.some((targets) => targets.has(sc) || targets.has(content))).toBe(false);
     expect(watchedSections()).toHaveLength(0);
   });
 
