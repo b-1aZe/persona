@@ -191,6 +191,11 @@ it("keeps the chosen terminal mounted across a temporary inventory or session me
   await settle();
   expect(host.querySelector("[data-test-terminal]")).toBe(terminal);
   expect(terminal!.closest("[inert]")).toBeNull();
+  // A failed native Codex home scan can also return an unknown row with all controls cleared.
+  act(() => applyCompleteSessions([row({ status: "unknown", capabilities: { read: false, send: false, terminal: false } })]));
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).toBe(terminal);
+  expect(terminal!.closest("[inert]")).toBeNull();
   act(() => applyCompleteSessions([row()]));
   act(() => root.render(<ChatView mid="mac" sid="s1" inPage terminalAvailable />));
   await settle();

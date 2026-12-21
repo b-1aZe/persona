@@ -1109,7 +1109,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
   // Keep a live connection across inventory gaps and temporary history projections. An explicit
   // refusal from the live host or the terminal RPC ends it, even if the page was already open.
-  const accessRevoked = !session?.source_kind && session?.capabilities?.terminal === false;
+  const accessRevoked = !session?.source_kind && session?.status !== "unknown" && session?.capabilities?.terminal === false;
   const termKept = terminalState === "open" && !accessRevoked;
   const canKeepTerminal = Boolean(inPage && !assistant && terminalState !== "unsupported" && (hasCurrentTerminal || termKept));
   const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
