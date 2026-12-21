@@ -1104,14 +1104,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const opening = Boolean(assistant) && !tr.items.length && outgoing > 0;
 
   // ── the middle of an agent's page: its conversation, or its terminal in place (lib/session-view.ts) ──
-  const [terminalState, setTerminalState] = useState<"closed" | "open" | "unsupported">("closed");
-  const unsupported = terminalState === "unsupported" || Boolean(session && !sessionCan(session, "terminal"));
+  const [terminalState, setTerminalState] = useState<"closed" | "open" | { refusedPane?: string }>("closed");
+  const refused = typeof terminalState === "object";
+  const unsupported = refused || Boolean(session && !sessionCan(session, "terminal"));
   const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
   // Keep a live connection across inventory gaps and temporary history projections. An explicit
   // refusal from the live host or the terminal RPC ends it, even if the page was already open.
   const accessRevoked = !session?.source_kind && session?.status !== "unknown" && session?.capabilities?.terminal === false;
+  // A refusal belongs to the pane. A refreshed inventory of the same pane must not start another connection.
+  if (refused && hasCurrentTerminal && session?.pane_id && session.pane_id !== terminalState.refusedPane) setTerminalState("closed");
   const termKept = terminalState === "open" && !accessRevoked;
-  const canKeepTerminal = Boolean(inPage && !assistant && terminalState !== "unsupported" && (hasCurrentTerminal || termKept));
+  const canKeepTerminal = Boolean(inPage && !assistant && !refused && (hasCurrentTerminal || termKept));
   const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
   const [view, setView] = useSessionView(mid, sid, canKeepTerminal);
   const switchable = Boolean(inPage && !assistant && (canKeepTerminal || view === "term"));
@@ -5825,7 +5828,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           {/* Files opens beside it (the Files panel, as on the "Terminal" page); the page's header is the panel's, so the panel keeps a toolbar of its own controls ("Single pane" / "Full view"…) */}
           <PageBoundary page={`term:${mid}/${sid}`}>
             <Suspense fallback={<div className="flex h-full items-center justify-center"><Loading /></div>}>
-              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} onUnsupported={() => setTerminalState("unsupported")} embedded /> : (
+              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} onUnsupported={() => setTerminalState({ refusedPane: session?.pane_id })} embedded /> : (
                 <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center p-4 text-center text-ink-2">
                   {unsupported ? t("chat-chatview.terminal_unsupported") : t("work-entry.terminal_unavailable")}
                 </div>

@@ -263,3 +263,24 @@ it.each(["capabilities", "refusal"])("retires an open terminal when the session 
   expect(location.search).toContain("view=chat");
   expect(terminalButton()).toBeNull();
 });
+
+it("keeps a refusal through inventory refreshes but lets the same session open its new terminal", async () => {
+  const { navigate } = await import("../../lib/router");
+  act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
+  const legacy = row({ host: "botmux", pane_id: "botmux:s1" });
+  await open(<ChatView mid="mac" sid="s1" inPage />, legacy);
+  act(() => host.querySelector<HTMLElement>("[data-test-terminal]")!.click());
+  await settle();
+  act(() => applyCompleteSessions([{ ...legacy, title: "Updated" }]));
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).toBeNull();
+  act(() => backToChat().click());
+  await settle();
+  expect(terminalButton()).toBeNull();
+  act(() => applyCompleteSessions([row({ host: "herdr", pane_id: "w1:p1", capabilities: { read: true, send: true, terminal: true } })]));
+  await settle();
+  expect(terminalButton()).not.toBeNull();
+  act(() => terminalButton()!.click());
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).not.toBeNull();
+});

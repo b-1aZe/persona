@@ -84,9 +84,8 @@ func (h *bmxStubHost) Snapshot(ctx context.Context) (*host.Layout, error) {
 
 func (h *bmxStubHost) Agents(ctx context.Context) ([]host.Agent, error) {
 	h.mu.Lock()
-	block := h.block
+	block, entered := h.block, h.entered
 	agents := slices.Clone(h.agents)
-	entered := h.entered
 	h.mu.Unlock()
 	if entered != nil {
 		h.enterOnce.Do(func() { close(entered) })
@@ -461,6 +460,11 @@ func TestBotmuxSessionNoticeAndCaps(t *testing.T) {
 	}
 	if caps := stub.caps(); !slices.Contains(caps, sidA) {
 		t.Fatalf("caps refresh for %s not requested: %v", sidA, caps)
+	}
+	writeClaudeProc(t, home, os.Getppid(), map[string]any{"sessionId": sidA, "cwd": bmxCwd, "kind": "interactive", "entrypoint": "cli", "status": "idle", "parkedJobId": "0d0000aa"})
+	parked := byID(listSessions(t, n))[sidA]
+	if c := parked.Capabilities; c == nil || !c.Read || c.Send || c.Terminal || parked.ReadOnlyReason == claudeAgentsList {
+		t.Fatalf("a parked message-only session must not offer the terminal: %+v", c)
 	}
 }
 
