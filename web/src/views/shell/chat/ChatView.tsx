@@ -5119,6 +5119,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onActivity={isMain ? openActivity : undefined}
         topCenter={topCenter}
         view={switchable ? view : undefined}
+        terminalUnavailable={view === "term" && !termKept}
         onView={switchable ? setView : undefined}
         onTerminal={openTerminal}
         viewDot={view === "term" && (interactions.length > 0 || state === "needs_you")}
@@ -5825,9 +5826,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <PageBoundary page={`term:${mid}/${sid}`}>
             <Suspense fallback={<div className="flex h-full items-center justify-center"><Loading /></div>}>
               {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} onUnsupported={() => setTerminalState("unsupported")} embedded /> : (
-                <div role="status" data-terminal-unavailable className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-ink-2">
+                <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center p-4 text-center text-ink-2">
                   {unsupported ? t("chat-chatview.terminal_unsupported") : t("work-entry.terminal_unavailable")}
-                  <Button tone="secondary" className="touch-hit" onClick={() => setView("chat")}>{t("agentmenus.back_to_chat")}</Button>
                 </div>
               )}
             </Suspense>
@@ -6032,6 +6032,7 @@ export const Header = memo(function Header({
   topCenter: navigation,
   view,
   onView,
+  terminalUnavailable,
   onTerminal,
   viewDot,
   termDot,
@@ -6086,6 +6087,7 @@ export const Header = memo(function Header({
   topCenter?: React.ReactNode;
   /** On an agent's page with a terminal to show: the view in the middle, and how to change it (the terminal button). */
   view?: SessionView;
+  terminalUnavailable?: boolean;
   onView?: (view: SessionView) => void;
   /** Shows the agent's terminal as its stopped line's Terminal does (in place, or its page's terminal view). */
   onTerminal?: () => void;
@@ -6633,7 +6635,7 @@ export const Header = memo(function Header({
     projectedPlacements,
   );
   const toolbarHasTerminal = toolbar.some((action) => action.key === CONVERSATION_TERMINAL);
-  const terminalVariant = projected?.entries.find(
+  const terminalVariant = terminalUnavailable ? "icon-label" : projected?.entries.find(
     (entry) => entry.id === CONVERSATION_TERMINAL,
   )?.variant;
   const overflowMenuItems: MenuItem[] = overflow.flatMap((action) => {
@@ -6941,7 +6943,7 @@ export const Header = memo(function Header({
         <ChatHeaderActions action={{
           key: CONVERSATION_TERMINAL,
           icon: view === "chat" ? "terminal" : "chat",
-          label: t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
+          label: terminalUnavailable ? t("agentmenus.back_to_chat") : t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
           variant: "icon-label",
           attentionDot: (view === "term" ? viewDot : termDot) ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: view === "chat" } : undefined,
           onSelect: flipView,

@@ -61,6 +61,7 @@ async function open(view: React.ReactElement, session = row()) {
   act(() => root.render(view));
   for (let i = 0; i < 6; i++) await settle();
 }
+const backToChat = () => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === t("agentmenus.back_to_chat"))!;
 const terminalButton = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("lib-terminals.terminal")}"]`);
 const dot = () => terminalButton()?.parentElement?.querySelector("[data-terminal-waits]") ?? null;
 const agent = { kind: "agent", mid: "mac", sid: "s1" } as const;
@@ -234,7 +235,7 @@ it.each([false, true])("a blocked message-only session opens chat without a term
   expect(host.querySelector("[data-test-terminal]")).toBeNull();
   const fallback = host.querySelector("[data-terminal-unavailable]");
   expect(fallback?.textContent).toContain(t("chat-chatview.terminal_unsupported"));
-  const back = fallback!.querySelector("button")!;
+  const back = backToChat();
   expect(back.textContent).toContain(t("agentmenus.back_to_chat"));
   act(() => back.click());
   await settle();
@@ -257,7 +258,7 @@ it.each(["capabilities", "refusal"])("retires an open terminal when the session 
   await settle();
   expect(host.querySelector("[data-test-terminal]")).toBeNull();
   expect(host.querySelector("[data-terminal-unavailable]")?.textContent).toContain(t("chat-chatview.terminal_unsupported"));
-  act(() => host.querySelector<HTMLButtonElement>("[data-terminal-unavailable] button")!.click());
+  act(() => backToChat().click());
   await settle();
   expect(location.search).toContain("view=chat");
   expect(terminalButton()).toBeNull();

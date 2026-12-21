@@ -145,7 +145,8 @@ export function PaneTerminal({
   const overflowAnchor = useRef<HTMLElement | null>(null);
   const [feed, setFeed] = useState<TerminalFeed | null>(null);
   const panelShown = useKeptPanelShown();
-  const v = useFeed(feed, panelShown);
+  const snapshot = useFeed(feed, panelShown);
+  const v = snapshot?.unavailable ? null : snapshot;
   const [keyBar, setKeyBar] = useState(savedKeyBar);
   const [options, setOptions] = useState<HTMLElement | null>(null);
   const [editing, setEditing] = useState(false);
@@ -187,8 +188,8 @@ export function PaneTerminal({
   const offline = Boolean(v?.offline);
   useEffect(() => onOffline?.(offline), [offline, onOffline]);
   useEffect(() => {
-    if (v?.unavailable) onUnsupported?.();
-  }, [v?.unavailable, onUnsupported]);
+    if (snapshot?.unavailable) onUnsupported?.();
+  }, [snapshot?.unavailable, onUnsupported]);
   const resumedAt = useResume(mid, sid);
   const back = resumedAt.phase === "done" ? resumedAt.at : 0;
   const stopped = isStoppedAgent(session);
@@ -451,7 +452,6 @@ export function PaneTerminal({
       }
     }
 
-  if (v?.unavailable) return <p role="status" className="m-auto p-4 text-center text-ink-2">{t("chat-chatview.terminal_unsupported")}</p>;
   return (
     <div
       ref={root}
@@ -529,6 +529,7 @@ export function PaneTerminal({
             v?.dropping && "ring-2 ring-inset ring-accent",
           )}
         >
+          {snapshot?.unavailable && <p role="status" className="p-4 text-center text-ink-2">{t("chat-chatview.terminal_unsupported")}</p>}
           {v && older.length > 0 && (
             <div className={cx("font-mono", !drawn && "w-max min-w-full")} style={rowsStyle(v.palette, v.fontFamily, v.fontSize)}>
               <DrawnRows rows={older} fold={drawn} fromEnd marks={v.marks} />
