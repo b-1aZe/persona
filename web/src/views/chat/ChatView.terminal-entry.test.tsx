@@ -22,7 +22,7 @@ vi.mock("../../lib/store", async (load) => ({
   listenSession: () => () => {},
 }));
 vi.mock("../../lib/panel", async (load) => ({ ...(await load<typeof import("../../lib/panel")>()), usePanel: () => null }));
-vi.mock("../session/TerminalPanel", () => ({ TerminalPanel: () => <div data-test-terminal /> }));
+vi.mock("../session/TerminalPanel", () => ({ TerminalPanel: ({ onUnsupported }: { onUnsupported: () => void }) => <div data-test-terminal onClick={onUnsupported} /> }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
 import { applyCompleteSessions, reset, setOutbox } from "../../lib/store";
@@ -217,4 +217,43 @@ it("keeps an explicit terminal URL on an unavailable surface for a history-only 
   expect(host.querySelector("[data-terminal-unavailable]")).toBeNull();
   expect(host.querySelector("[data-test-terminal]")).not.toBeNull();
   expect(host.querySelector("[data-test-terminal]")!.closest("[inert]")).toBeNull();
+});
+
+it.each([false, true])("a blocked message-only session opens chat without a terminal entry (phone %s)", async (phone) => {
+  media.phone = phone;
+  const { navigate } = await import("../../lib/router");
+  act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({
+    status: "blocked", state: "needs_you", capabilities: { read: true, send: true, terminal: false },
+  }));
+  expect(host.querySelector("[data-test-terminal]")).toBeNull();
+  const fallback = host.querySelector("[data-terminal-unavailable]");
+  expect(fallback?.textContent).toContain(t("chat-chatview.terminal_unsupported"));
+  const back = fallback!.querySelector("button")!;
+  expect(back.textContent).toContain(t("agentmenus.back_to_chat"));
+  act(() => back.click());
+  await settle();
+  expect(location.search).toContain("view=chat");
+  expect(terminalButton()).toBeNull();
+  expect((await menuItems()).some((x) => x.includes(t("lib-terminals.terminal")))).toBe(false);
+});
+
+it.each(["capabilities", "refusal"])("retires an open terminal when the session denies access through %s", async (source) => {
+  const { navigate } = await import("../../lib/router");
+  act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
+  await open(<ChatView mid="mac" sid="s1" inPage />);
+  const terminal = host.querySelector<HTMLElement>("[data-test-terminal]")!;
+  expect(terminal).not.toBeNull();
+  if (source === "capabilities") {
+    act(() => applyCompleteSessions([row({ capabilities: { read: true, send: true, terminal: false } })]));
+  } else {
+    act(() => terminal.click());
+  }
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).toBeNull();
+  expect(host.querySelector("[data-terminal-unavailable]")?.textContent).toContain(t("chat-chatview.terminal_unsupported"));
+  act(() => host.querySelector<HTMLButtonElement>("[data-terminal-unavailable] button")!.click());
+  await settle();
+  expect(location.search).toContain("view=chat");
+  expect(terminalButton()).toBeNull();
 });

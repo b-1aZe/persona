@@ -87,6 +87,7 @@ export function PaneTerminal({
   live,
   resumable,
   onOffline,
+  onUnsupported,
   compact,
   watchFirst,
   fullSupported,
@@ -109,6 +110,7 @@ export function PaneTerminal({
   resumable?: boolean;
   /** Whether the stream says the session is not running (the panel's Resume line says the terminal is gone). */
   onOffline?: (offline: boolean) => void;
+  onUnsupported?: () => void;
   /** Compact standalone header: fold secondary actions into a single overflow menu. */
   compact?: boolean;
   /** Start watching (the workspace's Terminal tab, #30419; TerminalFeed `watch`). */
@@ -184,6 +186,9 @@ export function PaneTerminal({
   // again at once instead of after the back-off.
   const offline = Boolean(v?.offline);
   useEffect(() => onOffline?.(offline), [offline, onOffline]);
+  useEffect(() => {
+    if (v?.unavailable) onUnsupported?.();
+  }, [v?.unavailable, onUnsupported]);
   const resumedAt = useResume(mid, sid);
   const back = resumedAt.phase === "done" ? resumedAt.at : 0;
   const stopped = isStoppedAgent(session);
@@ -446,6 +451,7 @@ export function PaneTerminal({
       }
     }
 
+  if (v?.unavailable) return <p role="status" className="m-auto p-4 text-center text-ink-2">{t("chat-chatview.terminal_unsupported")}</p>;
   return (
     <div
       ref={root}
@@ -710,6 +716,7 @@ export function TerminalPanel({
   onFiles,
   onClose,
   embedded,
+  onUnsupported,
   standalone,
   onToggleSidebar,
 }: {
@@ -725,6 +732,7 @@ export function TerminalPanel({
   onClose: () => void;
   /** Shown under a header of the page's own (a session's terminal view): this panel's header shrinks to a toolbar of its controls. */
   embedded?: boolean;
+  onUnsupported?: () => void;
   /** Standalone terminal workspace card (/terminal/<mid>/<id>): collapses header and toolbar into one compact 44px bar. */
   standalone?: boolean;
   /** Narrow-screen sidebar drawer button inside the compact standalone bar. */
@@ -853,6 +861,7 @@ export function TerminalPanel({
                   live={!leaving}
                   resumable={resumable}
                   onOffline={setPaneOffline}
+                  onUnsupported={onUnsupported}
                   compact={standalone}
                   watchFirst={side}
                   fullSupported={supported}
