@@ -762,7 +762,7 @@ func TestSweepMattersKeepsInFlightAsyncLaunchAttended(t *testing.T) {
 		cancel2()
 		<-stopped2
 		if st.matterState(todoID) != "violation" {
-			time.Sleep(10 * time.Millisecond)
+			<-tick.C
 		}
 	}
 	_, complete, live = st.sweepSnapshot()
