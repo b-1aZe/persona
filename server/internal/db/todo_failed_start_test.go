@@ -845,7 +845,7 @@ func TestLinkTodoAgentForPlanTaskClearsStartFailedButKeepsClosedDone(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.CancelTodo(ctx, todoID, base.Add(10*time.Second)); err != nil {
+		if _, err := d.CancelTodo(ctx, todoID, "", nil, base.Add(10*time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		inserted, _, err := d.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, todoID, "box", "sess-cancel", "Cancelled launch", "/ws/x", "codex", "", "assistant_start", todoID, base.Add(20*time.Second), &run)
