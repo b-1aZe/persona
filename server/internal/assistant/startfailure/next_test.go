@@ -64,3 +64,40 @@ func TestRemedyReason(t *testing.T) {
 		}
 	}
 }
+
+func TestNextStepInFlightAlwaysWaits(t *testing.T) {
+	retry, wait := NextStep(true, false, false, false, false, false, 0, 3)
+	if retry || !wait {
+		t.Fatalf("NextStep(inFlight=true, unkeyed) = (retry=%v, wait=%v), want (false, true)", retry, wait)
+	}
+	if why := PlanRefusal(true, false, false, false, false, false, 0, 3); why != StartingAgain {
+		t.Fatalf("PlanRefusal(inFlight=true, unkeyed) = %q, want %q", why, StartingAgain)
+	}
+	if got := ReuseStartPendingReason(false, false, false, true, StartingAgain, true); got != "another plan is starting an agent on it" {
+		t.Fatalf("ReuseStartPendingReason(reusing=true) = %q, want reusing reason", got)
+	}
+	if got := ReuseStartPendingReason(false, false, false, false, "", true); got != StartingAgain {
+		t.Fatalf("ReuseStartPendingReason(inFlight=true) = %q, want %q", got, StartingAgain)
+	}
+	for _, tc := range []struct {
+		name         string
+		planStarting int
+		admission    int
+		ownAdmission bool
+		otherRetry   bool
+		hasAgent     bool
+		want         bool
+	}{
+		{"single ordinary start", 1, 0, false, false, false, false},
+		{"single queued retry counts itself only", 1, 1, true, false, false, false},
+		{"ordinary start raced by queued retry", 1, 1, false, false, false, true},
+		{"two concurrent starts", 2, 0, false, false, false, true},
+		{"two concurrent queued retries", 2, 2, true, false, false, true},
+		{"unrelated retry claim active", 1, 0, false, true, false, true},
+		{"original already linked live agent", 1, 0, false, false, true, true},
+	} {
+		if got := DuplicateWorkspaceInFlight(tc.planStarting, tc.admission, tc.ownAdmission, tc.otherRetry, tc.hasAgent); got != tc.want {
+			t.Fatalf("%s: DuplicateWorkspaceInFlight = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

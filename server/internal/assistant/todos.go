@@ -2438,17 +2438,18 @@ func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoI
 }
 
 type todoAgentLinkMode struct {
-	replacement   *taskapp.Replacement
-	allowDone     bool
-	recovered     *proto.Session // A recovered Agent must still be unlinked when the link commits.
-	started       bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
-	still         func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
-	planID        string
-	beforeWrite   func() error
-	storeLink     func(time.Time) ([]string, error)
-	linkedAt      *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
-	handedOver    func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
-	fixedLinkedAt time.Time       // Replay of a previously claimed collaboration seat uses its stored link identity.
+	replacement        *taskapp.Replacement
+	allowDone          bool
+	recoverStartFailed bool
+	recovered          *proto.Session // A recovered Agent must still be unlinked when the link commits.
+	started            bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
+	still              func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
+	planID             string
+	beforeWrite        func() error
+	storeLink          func(time.Time) ([]string, error)
+	linkedAt           *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
+	handedOver         func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
+	fixedLinkedAt      time.Time       // Replay of a previously claimed collaboration seat uses its stored link identity.
 }
 
 var errTodoLinksChanged = errors.New("the to-do's Agents changed since this was decided")
@@ -2600,7 +2601,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		if !ok {
 			return db.ErrTodoNotFound
 		}
-		if t.DoneAt != nil && !mode.allowDone {
+		if t.DoneAt != nil && !mode.allowDone && !(mode.recoverStartFailed && startError == "" && t.failedStart()) {
 			return db.ErrTodoCompleted
 		}
 		if mode.recovered != nil && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
@@ -2629,6 +2630,9 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 	}
 
 	if target, ok := s.todos.todos[todoID]; ok {
+		if mode.recoverStartFailed && startError == "" && target.failedStart() {
+			s.todos.applyStartFailureLocked(target, nil, "", now, 0)
+		}
 		if r := mode.replacement; r != nil {
 			s.todos.releaseAgentsLocked(target, r.Released(), linkedAt)
 		}
@@ -2692,6 +2696,9 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 func (b *todoBook) applyStartFailureLocked(t *Todo, doneAt *time.Time, startError string, updatedAt time.Time, stateRevision int64) {
 	b.indexTodoLocked(t, false)
 	t.DoneAt, t.StartError, t.UpdatedAt, t.StateRevision = doneAt, startError, updatedAt, cmp.Or(stateRevision, t.StateRevision)
+	if doneAt == nil {
+		t.DoneReason = ""
+	}
 	b.indexTodoLocked(t, true)
 }
 

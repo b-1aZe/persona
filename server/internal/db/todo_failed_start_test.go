@@ -685,3 +685,182 @@ func TestCompareTaskQueueAttemptReconnectClaimRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestLinkTodoAgentForPlanTaskClearsStartFailedButKeepsClosedDone(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	base := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+
+	t.Run("start_failed_recovers_to_running_on_live_plan_link", func(t *testing.T) {
+		const todoID = "todo_link_recover_failed"
+		const planID = "plan_link_recover_failed"
+		if err := d.CreateTodo(ctx, TodoRow{ID: todoID, Title: "Slow launch", Origin: "conv1", CreatedAt: base, UpdatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		run, err := d.QueueTodoRun(ctx, todoID, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CreateTaskPlan(ctx, TaskPlanRow{
+			ID: planID, Conversation: "conv1",
+			Tasks:     testPlanTasksJSON(t, todoID, run, "", nil),
+			State:     "started",
+			CreatedAt: base, UpdatedAt: base,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.FailTodo(ctx, todoID, "Another task session is already starting in this workspace.", base.Add(30*time.Second), &run); err != nil {
+			t.Fatalf("FailTodo: %v", err)
+		}
+		failedState, err := d.ReadTodoState(ctx, todoID)
+		if err != nil || failedState.State.ExecutionState != "start_failed" || failedState.Legacy.DoneAt == nil || failedState.Legacy.StartError == "" {
+			t.Fatalf("precondition failed: state=%+v err=%v", failedState, err)
+		}
+
+		// Original launch succeeds and attaches its live session (allowDone=false, startError="").
+		beforeRun := run
+		if _, err := d.LinkTodoAgentForPlanTask(ctx, todoID, "box", "sess-orig", "Slow launch", "/ws/a", "codex", "", "manual", "", false, base.Add(2*time.Minute), planID, 0, "", &run); err != nil {
+			t.Fatalf("LinkTodoAgentForPlanTask on start_failed todo = %v, want nil", err)
+		}
+		if run.ReopenEpoch != beforeRun.ReopenEpoch || run.RunEpoch != beforeRun.RunEpoch+1 {
+			t.Fatalf("recovered run = %+v, want reopen=%d run=%d", run, beforeRun.ReopenEpoch, beforeRun.RunEpoch+1)
+		}
+		if dbRun, err := d.ReadTodoRun(ctx, todoID); err != nil || dbRun != run {
+			t.Fatalf("ReadTodoRun after recovery = (%+v, %v), want %+v", dbRun, err, run)
+		}
+		row, err := d.GetTodo(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.DoneAt != nil || row.StartError != "" || row.DoneBy != "" || row.DoneReason != "" {
+			t.Fatalf("stale start_failed fields survived live link: DoneAt=%v StartError=%q DoneBy=%q DoneReason=%q",
+				row.DoneAt, row.StartError, row.DoneBy, row.DoneReason)
+		}
+		st, err := d.ReadTodoState(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State.Lifecycle != "open" || st.State.ExecutionState != "running" {
+			t.Fatalf("state after live link = %+v, want lifecycle=open execution_state=running", st.State)
+		}
+	})
+
+	t.Run("user_completed_todo_still_returns_ErrTodoCompleted_and_stays_done", func(t *testing.T) {
+		const todoID = "todo_link_closed_by_user"
+		const planID = "plan_link_closed_by_user"
+		if err := d.CreateTodo(ctx, TodoRow{ID: todoID, Title: "User finished", Origin: "conv1", CreatedAt: base, UpdatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		run, err := d.QueueTodoRun(ctx, todoID, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CreateTaskPlan(ctx, TaskPlanRow{
+			ID: planID, Conversation: "conv1",
+			Tasks:     testPlanTasksJSON(t, todoID, run, "", nil),
+			State:     "started",
+			CreatedAt: base, UpdatedAt: base,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		done := true
+		if _, err := d.UpdateTodo(ctx, todoID, nil, nil, &done, base.Add(10*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.LinkTodoAgentForPlanTask(ctx, todoID, "box", "sess-late", "User finished", "/ws/b", "codex", "", "manual", "", false, base.Add(20*time.Second), planID, 0, "", &run); !errors.Is(err, ErrTodoCompleted) {
+			t.Fatalf("LinkTodoAgentForPlanTask(allowDone=false) on closed todo = %v, want ErrTodoCompleted", err)
+		}
+		if _, err := d.LinkTodoAgentForPlanTask(ctx, todoID, "box", "sess-late", "User finished", "/ws/b", "codex", "", "manual", "", true, base.Add(20*time.Second), planID, 0, "", &run); err != nil {
+			t.Fatalf("LinkTodoAgentForPlanTask(allowDone=true) on closed todo = %v", err)
+		}
+		row, err := d.GetTodo(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.DoneAt == nil || row.StartError != "" {
+			t.Fatalf("closed todo altered by allowDone link: DoneAt=%v StartError=%q", row.DoneAt, row.StartError)
+		}
+		st, err := d.ReadTodoState(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State.Lifecycle != "closed" {
+			t.Fatalf("closed todo lifecycle = %q, want closed", st.State.Lifecycle)
+		}
+	})
+
+	t.Run("unrelated_link_does_not_clear_start_failed_but_exact_creation_id_does", func(t *testing.T) {
+		const todoID = "todo_link_creation_guard"
+		if err := d.CreateTodo(ctx, TodoRow{ID: todoID, Title: "Creation guard", Origin: "conv1", CreatedAt: base, UpdatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		run, err := d.QueueTodoRun(ctx, todoID, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.FailTodo(ctx, todoID, "launcher crashed", base.Add(15*time.Second), &run); err != nil {
+			t.Fatal(err)
+		}
+		// Unrelated manual or workspace auto-link must NOT clear a genuine start_failed.
+		if _, err := d.LinkTodoAgent(ctx, todoID, "box", "sess-unrelated", "Unrelated", "/ws/u", "codex", "", base.Add(20*time.Second)); !errors.Is(err, ErrTodoCompleted) {
+			t.Fatalf("manual LinkTodoAgent on start_failed = %v, want ErrTodoCompleted", err)
+		}
+		if _, _, err := d.AutoLinkUnlinkedTodoAgent(ctx, todoID, "box", "sess-ws", "Workspace", "/ws/u", "codex", "", "space", "box/u", base.Add(21*time.Second), nil); !errors.Is(err, ErrTodoCompleted) {
+			t.Fatalf("AutoLinkUnlinkedTodoAgent on start_failed = %v, want ErrTodoCompleted", err)
+		}
+		if st, err := d.ReadTodoState(ctx, todoID); err != nil || st.State.ExecutionState != "start_failed" {
+			t.Fatalf("unrelated links altered start_failed state: %+v %v", st, err)
+		}
+
+		// Delayed exact creation-id link (source="assistant_start") recovers start_failed -> running.
+		beforeRun := run
+		inserted, _, err := d.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, todoID, "box", "sess-created", "Creation guard", "/ws/c", "codex", "", "assistant_start", todoID, base.Add(30*time.Second), &run)
+		if err != nil || !inserted {
+			t.Fatalf("AutoLinkUnlinkedTodoAgentOfDoneTask = (%v, %v), want (true, nil)", inserted, err)
+		}
+		if run.ReopenEpoch != beforeRun.ReopenEpoch || run.RunEpoch != beforeRun.RunEpoch+1 {
+			t.Fatalf("delayed creation-id run = %+v, want reopen=%d run=%d", run, beforeRun.ReopenEpoch, beforeRun.RunEpoch+1)
+		}
+		row, err := d.GetTodo(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.DoneAt != nil || row.StartError != "" {
+			t.Fatalf("delayed creation-id link kept stale start_failed: DoneAt=%v StartError=%q", row.DoneAt, row.StartError)
+		}
+		st, err := d.ReadTodoState(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State.Lifecycle != "open" || st.State.ExecutionState != "running" {
+			t.Fatalf("state after delayed creation-id link = %+v, want open/running", st.State)
+		}
+	})
+
+	t.Run("cancelled_todo_is_not_revived_by_delayed_creation_id_link", func(t *testing.T) {
+		const todoID = "todo_link_cancelled_guard"
+		if err := d.CreateTodo(ctx, TodoRow{ID: todoID, Title: "Cancelled launch", Origin: "conv1", CreatedAt: base, UpdatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		run, err := d.QueueTodoRun(ctx, todoID, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.CancelTodo(ctx, todoID, base.Add(10*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		inserted, _, err := d.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, todoID, "box", "sess-cancel", "Cancelled launch", "/ws/x", "codex", "", "assistant_start", todoID, base.Add(20*time.Second), &run)
+		if err != nil || !inserted {
+			t.Fatalf("AutoLinkUnlinkedTodoAgentOfDoneTask on cancelled = (%v, %v), want (true, nil)", inserted, err)
+		}
+		row, err := d.GetTodo(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.DoneAt == nil || row.DoneBy != DoneByCancelled {
+			t.Fatalf("cancelled todo was revived: DoneAt=%v DoneBy=%q", row.DoneAt, row.DoneBy)
+		}
+		if st, err := d.ReadTodoState(ctx, todoID); err != nil || st.State.Lifecycle != "cancelled" {
+			t.Fatalf("cancelled lifecycle altered: %+v %v", st, err)
+		}
+	})
+}

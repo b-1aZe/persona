@@ -1864,8 +1864,10 @@ func (d *DB) autoLinkTodoAgent(ctx context.Context, todoID, machineID, sessionID
 
 	var inserted bool
 	var releasedTodoIDs []string
+	var committedRun *TodoRun
 	alreadyLinked := errors.New("todo agent link already exists")
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		committedRun = nil
 		targetDoneAt, err := lockTodoAgentMembership(ctx, tx, todoID, machineID, sessionID)
 		if err != nil {
 			return err
@@ -1939,13 +1941,17 @@ func (d *DB) autoLinkTodoAgent(ctx context.Context, todoID, machineID, sessionID
 		if err := checkDispatchLink(ctx, tx, todoID, machineID, sessionID); err != nil {
 			return err
 		}
-		return d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, run, source == "assistant_start", false)
+		committedRun, err = d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, run, source == "assistant_start", false, allowDone && source == "assistant_start" && startError == "")
+		return err
 	})
 	if errors.Is(err, alreadyLinked) {
 		return false, nil, nil
 	}
 	if err != nil {
 		return false, nil, err
+	}
+	if run != nil && committedRun != nil {
+		*run = *committedRun
 	}
 	return inserted, releasedTodoIDs, nil
 }
@@ -1987,23 +1993,35 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 	}
 	defer conn.Release()
 
+	var expected *TodoRun
+	if len(runs) > 0 {
+		expected = runs[0]
+	}
 	var releasedTodoIDs []string
+	var committedRun *TodoRun
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		committedRun = nil
 		targetDoneAt, err := lockTodoAgentMembership(ctx, tx, todoID, machineID, sessionID)
 		if err != nil {
 			return err
-		}
-		var expected *TodoRun
-		if len(runs) > 0 {
-			expected = runs[0]
 		}
 		if settlement != nil {
 			if err := checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, todoID, settlement.attemptKey, expected); err != nil {
 				return err
 			}
 		}
+		recoverStartFailed := settlement != nil && !allowDone && startError == ""
 		if targetDoneAt != nil && !allowDone {
-			return ErrTodoCompleted
+			if !recoverStartFailed {
+				return ErrTodoCompleted
+			}
+			edit, err := readTodoStateEdit(ctx, tx, todoID, d.todoState)
+			if err != nil {
+				return err
+			}
+			if edit.completed() || edit.record.ExecutionState != "start_failed" {
+				return ErrTodoCompleted
+			}
 		}
 
 		// Find other active links for this agent and release them.
@@ -2059,10 +2077,14 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 		if err := checkDispatchLink(ctx, tx, todoID, machineID, sessionID); err != nil {
 			return err
 		}
-		return d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, expected, false, handedOver)
+		committedRun, err = d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, expected, false, handedOver, recoverStartFailed)
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	if expected != nil && committedRun != nil {
+		*expected = *committedRun
 	}
 	return releasedTodoIDs, nil
 }
