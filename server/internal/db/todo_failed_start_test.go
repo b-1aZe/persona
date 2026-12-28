@@ -811,14 +811,54 @@ func TestLinkTodoAgentForPlanTaskClearsStartFailedButKeepsClosedDone(t *testing.
 			t.Fatalf("unrelated links altered start_failed state: %+v %v", st, err)
 		}
 
-		// Delayed exact creation-id link (source="assistant_start") recovers start_failed -> running.
+		// Delayed exact creation-id link (source="assistant_start") recovers start_failed -> running,
+		// leaves the caller's shared CreationRun pointer untouched (no data race), and atomically
+		// settles matching started task_plans rows so a late RPC return or queue sweep stays aligned.
+		const planID = "plan_link_creation_guard"
+		const siblingID = "todo_link_creation_sibling"
+		if err := d.CreateTodo(ctx, TodoRow{ID: siblingID, Title: "Sibling", Origin: "conv1", CreatedAt: base, UpdatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		siblingRun, err := d.QueueTodoRun(ctx, siblingID, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planTasks, err := json.Marshal([]map[string]any{
+			{
+				"todo_id":       siblingID,
+				"todo_run":      map[string]int64{"reopen_epoch": siblingRun.ReopenEpoch, "run_epoch": siblingRun.RunEpoch},
+				"start_attempt": map[string]string{"idempotency_key": "k-sib"},
+			},
+			{
+				"todo_id":             todoID,
+				"todo_run":            map[string]int64{"reopen_epoch": run.ReopenEpoch, "run_epoch": run.RunEpoch},
+				"start_attempt":       map[string]string{"idempotency_key": "k-create"},
+				"start_op_id":         "k-create",
+				"dispatch_action_key": "act-1",
+				"error":               "launcher crashed",
+				"error_code":          "launcher_failed",
+				"queue":               map[string]any{"key": "machine_reconnect", "claimed": true},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CreateTaskPlan(ctx, TaskPlanRow{
+			ID: planID, Conversation: "conv1", Tasks: planTasks, State: "started", CreatedAt: base, UpdatedAt: base,
+		}); err != nil {
+			t.Fatal(err)
+		}
 		beforeRun := run
 		inserted, _, err := d.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, todoID, "box", "sess-created", "Creation guard", "/ws/c", "codex", "", "assistant_start", todoID, base.Add(30*time.Second), &run)
 		if err != nil || !inserted {
 			t.Fatalf("AutoLinkUnlinkedTodoAgentOfDoneTask = (%v, %v), want (true, nil)", inserted, err)
 		}
-		if run.ReopenEpoch != beforeRun.ReopenEpoch || run.RunEpoch != beforeRun.RunEpoch+1 {
-			t.Fatalf("delayed creation-id run = %+v, want reopen=%d run=%d", run, beforeRun.ReopenEpoch, beforeRun.RunEpoch+1)
+		if run != beforeRun {
+			t.Fatalf("AutoLinkUnlinkedTodoAgentOfDoneTask mutated caller run pointer: got %+v, want unchanged %+v", run, beforeRun)
+		}
+		wantRun := TodoRun{ReopenEpoch: beforeRun.ReopenEpoch, RunEpoch: beforeRun.RunEpoch + 1}
+		if dbRun, err := d.ReadTodoRun(ctx, todoID); err != nil || dbRun != wantRun {
+			t.Fatalf("delayed creation-id DB run = (%+v, %v), want %+v", dbRun, err, wantRun)
 		}
 		row, err := d.GetTodo(ctx, todoID)
 		if err != nil {
@@ -833,6 +873,44 @@ func TestLinkTodoAgentForPlanTaskClearsStartFailedButKeepsClosedDone(t *testing.
 		}
 		if st.State.Lifecycle != "open" || st.State.ExecutionState != "running" {
 			t.Fatalf("state after delayed creation-id link = %+v, want open/running", st.State)
+		}
+		planRow, err := d.TaskPlan(ctx, planID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hasQueue bool
+		if err := d.QueryRow(ctx, `SELECT COALESCE(has_queue, false) FROM task_plans WHERE id = $1`, planID).Scan(&hasQueue); err != nil {
+			t.Fatal(err)
+		}
+		var stored []struct {
+			TodoID       string          `json:"todo_id"`
+			StartOpID    string          `json:"start_op_id"`
+			ActionKey    string          `json:"dispatch_action_key"`
+			Error        string          `json:"error"`
+			ErrorCode    string          `json:"error_code"`
+			Run          *TodoRun        `json:"todo_run"`
+			StartAttempt json.RawMessage `json:"start_attempt"`
+			Queue        json.RawMessage `json:"queue"`
+		}
+		if err := json.Unmarshal(planRow.Tasks, &stored); err != nil {
+			t.Fatalf("unmarshal plan tasks: %v", err)
+		}
+		if len(stored) != 2 {
+			t.Fatalf("stored tasks len = %d, want 2", len(stored))
+		}
+		if stored[0].Run == nil || *stored[0].Run != siblingRun || len(stored[0].StartAttempt) == 0 {
+			t.Fatalf("sibling task modified by delayed auto-link plan settlement: %+v", stored[0])
+		}
+		if stored[1].Run == nil || *stored[1].Run != wantRun {
+			t.Fatalf("delayed auto-link did not rebind plan todo_run: got %+v, want %+v", stored[1].Run, wantRun)
+		}
+		if hasQueue || len(stored[1].Queue) != 0 || len(stored[1].StartAttempt) != 0 || stored[1].StartOpID != "" || stored[1].ActionKey != "" || stored[1].Error != "" || stored[1].ErrorCode != "" {
+			t.Fatalf("delayed auto-link left stale plan settlement fields: hasQueue=%v task=%+v", hasQueue, stored[1])
+		}
+		// A late original session.start RPC returning after delayed auto-link already settled the plan
+		// sees ErrStartAttemptSuperseded and exits cleanly without failing the task.
+		if _, err := d.LinkTodoAgentForPlanTask(ctx, todoID, "box", "sess-created", "Creation guard", "/ws/c", "codex", "", "manual", "", false, base.Add(35*time.Second), planID, 1, "k-create", &beforeRun); !errors.Is(err, ErrStartAttemptSuperseded) {
+			t.Fatalf("late LinkTodoAgentForPlanTask after delayed auto-link = %v, want ErrStartAttemptSuperseded", err)
 		}
 	})
 
