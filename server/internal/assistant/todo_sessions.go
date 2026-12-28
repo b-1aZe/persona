@@ -246,7 +246,7 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 	target := s.todos.todos[todoID]
 	if target != nil {
 		if startError == "" && target.failedStart() {
-			s.todos.applyStartFailureLocked(target, nil, "", linkedAt, 0)
+			s.todos.applyStartFailureLocked(target, nil, "", linkedAt, target.StateRevision+1)
 			s.todos.activeBySession[[2]string{machine, c.SessionID}] = todoID
 		}
 		// The guarded insert proved no target row existed. Keep that rule in memory too: no dismissed row is revived.

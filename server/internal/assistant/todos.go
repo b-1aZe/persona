@@ -2632,7 +2632,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 
 	if target, ok := s.todos.todos[todoID]; ok {
 		if mode.recoverStartFailed && startError == "" && target.failedStart() {
-			s.todos.applyStartFailureLocked(target, nil, "", now, 0)
+			s.todos.applyStartFailureLocked(target, nil, "", now, target.StateRevision+1)
 		}
 		if r := mode.replacement; r != nil {
 			s.todos.releaseAgentsLocked(target, r.Released(), linkedAt)
