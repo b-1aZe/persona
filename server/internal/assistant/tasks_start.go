@@ -911,8 +911,7 @@ func (s *Service) reusableTodo(ctx context.Context, conversation, id string, tak
 // ones, another plan taking it over: tasksState.retrying) is not taken by a plan.
 const errStartingAgain = startfailure.StartingAgain
 
-// heldByStart returns an error when t's pending or in-flight start keeps a new plan off it.
-// taking: the caller holds the start claim itself.
+// heldByStart returns an error when t's pending or in-flight start keeps a new plan off it (taking: caller holds the start claim).
 func (s *Service) heldByStart(ctx context.Context, t Todo, taking bool) error {
 	var reusing, inFlight bool
 	if !taking {
@@ -1319,15 +1318,12 @@ func (s *Service) startPlanTaskAsync(planID, conversation string, i int, t PlanT
 		s.tasks.mu.Lock()
 		livesnapshot.TrackInFlight(&s.tasks.planTaskStarting, t.TodoID)
 		s.tasks.mu.Unlock()
+		t.dropInFlightLocked = startfailure.ChainDrop(t.dropInFlightLocked, func() { livesnapshot.ReleaseInFlight(s.tasks.planTaskStarting, t.TodoID) })
 	}
 	go func() {
 		defer s.taskStarting.Add(-1)
-		if t.TodoID != "" {
-			defer func() {
-				s.tasks.mu.Lock()
-				livesnapshot.ReleaseInFlight(s.tasks.planTaskStarting, t.TodoID)
-				s.tasks.mu.Unlock()
-			}()
+		if t.dropInFlightLocked != nil {
+			defer func() { s.tasks.mu.Lock(); t.dropInFlightLocked(); s.tasks.mu.Unlock() }()
 		}
 		s.runPlanTaskStart(planID, conversation, i, t, retry, func(PlanTask) {
 			if after != nil {
@@ -1737,8 +1733,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		if err == nil {
 			patchSettlementTask(s, ctx, planID, i, t, "record dispatch", func(pt *PlanTask) {
-				pt.Dispatch = t.Dispatch
-				pt.WorkspaceError = nil
+				pt.Dispatch, pt.WorkspaceError = t.Dispatch, nil
 				pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
 				pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 				if t.Queue != nil {
@@ -1816,11 +1811,17 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	if errCode(err) == proto.CodeWorkspaceStartInFlight && t.TodoID != "" {
+		cur, ok := s.todoNow(t.TodoID)
 		s.tasks.mu.Lock()
-		starting, admitting := s.tasks.planTaskStarting[t.TodoID], s.tasks.admissionDispatching[t.TodoID]
-		otherRetry := !retry && t.ReuseTodo == "" && !t.reconnectReplay && s.tasks.retrying[t.TodoID] != nil
+		dup := startfailure.DuplicateWorkspaceInFlight(s.tasks.planTaskStarting[t.TodoID], s.tasks.admissionDispatching[t.TodoID], !t.reconnectReplay, t.Queue != nil && t.Queue.Claimed && !t.reconnectReplay && t.Queue.Key != workspaceQueueKey, !retry && t.ReuseTodo == "" && !t.reconnectReplay && s.tasks.retrying[t.TodoID] != nil, ok && t.hasOtherAgent(cur))
+		if dup && t.dropInFlightLocked != nil {
+			t.dropInFlightLocked()
+		}
 		s.tasks.mu.Unlock()
-		if cur, ok := s.todoNow(t.TodoID); startfailure.DuplicateWorkspaceInFlight(starting, admitting, t.Queue != nil && t.Queue.Claimed, otherRetry, ok && t.hasOtherAgent(cur)) {
+		if dup {
+			patchSettlementTask(s, ctx, planID, i, t, "settle duplicate start", func(pt *PlanTask) {
+				pt.Error, pt.ErrorCode, pt.Queue, pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = err.Error(), proto.CodeWorkspaceStartInFlight, nil, "", nil, ""
+			})
 			s.rejectPlannedHandoff(ctx, &t, err)
 			return
 		}
@@ -1840,12 +1841,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// next rather than "waiting" until the queue's bounds run out (#8092).
 		s.clearSettlementQueue(ctx, planID, i, t)
 	}
-	if args["launcher"] == "" {
-		if args == nil {
-			args = map[string]string{}
-		}
-		args["launcher"] = s.models().StartLauncher(ctx, t.Launcher)
-	}
+	args = startfailure.WithDefaultLauncher(args, s.models().StartLauncher(ctx, t.Launcher))
 	if !t.usesPreparedWorkspace() && t.RequestGate == "" && !stoploss.IsBlocked(err) && s.beginRemedy(ctx, planID, i, t, err, code, args, reason) {
 		return
 	}
@@ -2351,6 +2347,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	s.logf("task %s: retrying its start on %s", todoID, m.ID)
 	started = true
 	t.inPane = inPane
+	t.dropInFlightLocked = startfailure.ChainDrop(t.dropInFlightLocked, func() { dropRetryingLocked(s.tasks.retrying, todoID, st) })
 	s.startPlanTaskAsync(p.ID, p.Conversation, i, t, true, func() { s.endTaskStart(todoID, st, proto.Session{}) })
 	return view, true, nil
 }

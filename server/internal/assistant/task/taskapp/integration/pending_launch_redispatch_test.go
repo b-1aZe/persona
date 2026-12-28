@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,10 +27,12 @@ type pendingLaunchHub struct {
 	*workspaceStartHub
 	mu          sync.Mutex
 	holdNext    bool
+	holdAll     bool
 	heldCwd     string
 	entered     chan string
 	release     chan struct{}
 	failErr     error
+	failHeldErr error
 	startCalls  int
 	inFlightErr int
 }
@@ -72,7 +75,7 @@ func (h *pendingLaunchHub) DeviceCall(ctx context.Context, p assistant.DeviceCal
 
 		h.mu.Lock()
 		h.startCalls++
-		if h.heldCwd != "" && h.heldCwd == cwd {
+		if !h.holdAll && h.heldCwd != "" && h.heldCwd == cwd {
 			h.inFlightErr++
 			h.mu.Unlock()
 			return nil, &rpc.Error{
@@ -86,9 +89,10 @@ func (h *pendingLaunchHub) DeviceCall(ctx context.Context, p assistant.DeviceCal
 			h.mu.Unlock()
 			return nil, err
 		}
-		hold := h.holdNext
+		hold := h.holdNext || h.holdAll
 		rel := h.release
-		if hold {
+		heldErr := h.failHeldErr
+		if hold && !h.holdAll {
 			h.holdNext = false
 			h.heldCwd = cwd
 		}
@@ -110,7 +114,13 @@ func (h *pendingLaunchHub) DeviceCall(ctx context.Context, p assistant.DeviceCal
 			if h.heldCwd == cwd {
 				h.heldCwd = ""
 			}
+			if heldErr != nil {
+				h.inFlightErr++
+			}
 			h.mu.Unlock()
+			if heldErr != nil {
+				return nil, heldErr
+			}
 		}
 	}
 	return h.workspaceStartHub.DeviceCall(ctx, p)
@@ -791,5 +801,510 @@ func TestLateOriginalReconnectLaunchRebindsPlanEpochAndClearsAttemptAndQueue(t *
 	}
 	if pt.Queue != nil || hasQueue || len(pt.StartAttempt) != 0 || pt.StartOpID != "" || pt.Error != "" {
 		t.Fatalf("stale settlement state left in plan after recovery: task=%+v hasQueue=%v", pt, hasQueue)
+	}
+}
+
+// Regression for PR #45363 Blocking review #1:
+// When a duplicate launch hits workspace_start_in_flight while the original launch for the same
+// to-do is still in flight, runPlanTaskStart must settle the duplicate plan task (record Error,
+// clear Queue / start_attempt / start_op_id / dispatch_action_key) without failing the to-do,
+// so neither releaseReconnectClaim nor later sweeps/recovery re-dispatch the duplicate.
+func TestDuplicateWorkspaceInFlightSettlesDuplicatePlanAndQueue(t *testing.T) {
+	database, store := openTerminalTestDB(t)
+	ctx := t.Context()
+	if err := store.PutSetting(ctx, "assistant", map[string]any{
+		"machine_id": "server",
+		"main":       "conv1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const homeDir = "/home/me"
+	const repoRoot = homeDir + "/code/app"
+
+	hub := newPendingLaunchHub(homeDir, repoRoot)
+	for i := range hub.devices {
+		if hub.devices[i].ID == "box" {
+			hub.devices[i].StartIdempotency = true
+		}
+	}
+	hub.mu.Lock()
+	hub.holdNext = true
+	hub.mu.Unlock()
+	released := false
+	releaseStart := func() {
+		if !released {
+			released = true
+			close(hub.release)
+		}
+	}
+
+	s := newService(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    safeTestLogf(t),
+	})
+	defer s.Close()
+	defer releaseStart()
+
+	if _, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{
+		"tasks": []map[string]any{{
+			"title":      "Original in-flight launch",
+			"goal":       "Keep original launch healthy when a duplicate hits workspace_start_in_flight",
+			"role":       "worker",
+			"machine":    "box",
+			"cwd":        repoRoot,
+			"workspace":  map[string]any{"existing": repoRoot, "queue": false},
+			"prompt":     "Run checks",
+			"done_when":  []string{"Checks completed"},
+			"permission": "default",
+		}},
+	}); err != nil {
+		t.Fatalf("task_plan: %v", err)
+	}
+	select {
+	case <-hub.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for original session.start")
+	}
+
+	todoID, _, _, _, found := findTodoByTitle(t, s, "Original in-flight launch")
+	if !found || todoID == "" {
+		t.Fatal("original todo not found")
+	}
+	origRow, err := database.GetTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRun, err := database.ReadTodoRun(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a duplicate started plan for the same to-do with a reconnect queue, start_attempt,
+	// start_op_id, and dispatch_action_key. NodeConnected will dispatch it concurrently against
+	// the same workspace while the original launch is blocked in session.start.
+	const dupPlanID = "plan_dup_ws_inflight"
+	now := time.Now().UTC()
+	dupTasks, err := json.Marshal([]map[string]any{{
+		"title":               "Duplicate queued launch",
+		"goal":                "Must settle without touching the to-do",
+		"role":                "worker",
+		"machine":             "box",
+		"cwd":                 repoRoot,
+		"workspace":           map[string]any{"existing": repoRoot, "queue": false},
+		"prompt":              "Run checks",
+		"permission":          "default",
+		"todo_id":             todoID,
+		"todo_run":            origRun,
+		"start_op_id":         "op-dup-inflight",
+		"dispatch_action_key": "act-dup-inflight",
+		"start_attempt": map[string]any{
+			"idempotency_key": proto.NewStartIdempotencyKey(now),
+			"machine_id":      "box",
+			"launcher":        "claude",
+			"since":           now,
+		},
+		"queue": map[string]any{
+			"attempt":           0,
+			"key":               "machine_reconnect",
+			"queued_at":         origRow.CreatedAt,
+			"next_at":           now.Add(10 * time.Minute),
+			"reason":            "waiting for computer",
+			"reconnect_machine": "box",
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			`INSERT INTO task_plans (id, conversation, tasks, state, has_queue, created_at, updated_at)
+			 VALUES ($1, 'conv1', $2::jsonb, 'started', true, $3, $3)`,
+			dupPlanID, dupTasks, now)
+		return err
+	}); err != nil {
+		t.Fatalf("insert duplicate plan: %v", err)
+	}
+
+	type dupStoredTask struct {
+		TodoID            string          `json:"todo_id"`
+		Error             string          `json:"error"`
+		ErrorCode         string          `json:"error_code"`
+		StartOpID         string          `json:"start_op_id"`
+		DispatchActionKey string          `json:"dispatch_action_key"`
+		StartAttempt      json.RawMessage `json:"start_attempt"`
+		Queue             json.RawMessage `json:"queue"`
+	}
+	loadDupPlan := func() (dupStoredTask, bool, bool) {
+		var tasksRaw json.RawMessage
+		var hasQueue bool
+		if err := database.QueryRow(ctx, `SELECT tasks, COALESCE(has_queue, false) FROM task_plans WHERE id = $1`, dupPlanID).Scan(&tasksRaw, &hasQueue); err != nil {
+			return dupStoredTask{}, false, false
+		}
+		var tasks []dupStoredTask
+		if err := json.Unmarshal(tasksRaw, &tasks); err != nil || len(tasks) == 0 {
+			return dupStoredTask{}, false, false
+		}
+		return tasks[0], hasQueue, true
+	}
+
+	s.NodeConnected(ctx, "box")
+
+	// Wait for the duplicate attempt to hit workspace_start_in_flight and finish its handler.
+	waitWorkspaceCond(t, "duplicate launch rejected by workspace_start_in_flight", func() bool {
+		_, rejects := hub.calls()
+		return rejects >= 1
+	})
+	// Wait for the duplicate plan task to be settled (error recorded, queue & attempt cleared).
+	waitWorkspaceCond(t, "duplicate plan task settled with cleared queue and start_attempt", func() bool {
+		pt, hasQueue, ok := loadDupPlan()
+		return ok && pt.Error != "" && !hasQueue && len(pt.Queue) == 0 && len(pt.StartAttempt) == 0 && pt.StartOpID == "" && pt.DispatchActionKey == ""
+	})
+
+	pt, hasQueue, ok := loadDupPlan()
+	if !ok {
+		t.Fatal("duplicate plan missing")
+	}
+	if pt.ErrorCode != proto.CodeWorkspaceStartInFlight {
+		t.Fatalf("duplicate plan error_code = %q, want %q", pt.ErrorCode, proto.CodeWorkspaceStartInFlight)
+	}
+	if hasQueue || len(pt.Queue) != 0 || len(pt.StartAttempt) != 0 || pt.StartOpID != "" || pt.DispatchActionKey != "" {
+		t.Fatalf("duplicate plan left unsettled: task=%+v hasQueue=%v", pt, hasQueue)
+	}
+
+	// The to-do itself must remain open and active (not marked start_failed).
+	midRow, err := database.GetTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if midRow.DoneAt != nil || midRow.StartError != "" {
+		t.Fatalf("duplicate refusal corrupted to-do state: DoneAt=%v StartError=%q", midRow.DoneAt, midRow.StartError)
+	}
+	getRaw, err := runToolJSON(t, s, "conv1", "task_get", map[string]any{"id": todoID})
+	if err != nil {
+		t.Fatalf("task_get while original still starting: %v", err)
+	}
+	phase, workingReason, _, startErr, hasFail, _ := parseTaskGetReply(t, getRaw)
+	if phase != "working" || workingReason != "starting" || startErr != "" || hasFail {
+		t.Fatalf("task_get after duplicate refusal = phase:%q working:%q startErr:%q hasFail:%v",
+			phase, workingReason, startErr, hasFail)
+	}
+
+	// Re-notifying NodeConnected must NOT re-claim or re-dispatch the settled duplicate plan.
+	startsBefore, rejectsBefore := hub.calls()
+	s.NodeConnected(ctx, "box")
+	if pt2, hasQueue2, ok2 := loadDupPlan(); !ok2 || hasQueue2 || len(pt2.Queue) != 0 || pt2.Error == "" {
+		t.Fatalf("duplicate plan changed after second NodeConnected: ok=%v hasQueue=%v task=%+v", ok2, hasQueue2, pt2)
+	}
+
+	// Releasing the original session.start links the live session cleanly, and no extra launch ran.
+	releaseStart()
+	waitWorkspaceCond(t, "original session linked cleanly", func() bool {
+		_, startErr, doneAt, agents, ok := findTodoByTitle(t, s, "Original in-flight launch")
+		return ok && doneAt == nil && startErr == "" && len(agents) == 1
+	})
+	startsAfter, rejectsAfter := hub.calls()
+	if startsAfter != startsBefore || rejectsAfter != rejectsBefore {
+		t.Fatalf("settled duplicate plan was re-dispatched: starts %d->%d rejects %d->%d",
+			startsBefore, startsAfter, rejectsBefore, rejectsAfter)
+	}
+}
+
+// Regression for Codex P2 review on PR #45363:
+// If two concurrent launches for the same to-do BOTH receive workspace_start_in_flight (e.g. a
+// third task occupies the workspace), they must not both drop out as duplicates and leave the
+// to-do silently open with no live agent and no queue. Strictly one settles as duplicate while the
+// last surviving launch falls through and records start_failed on the to-do.
+func TestConcurrentWorkspaceInFlightDoubleRejectionRecordsStartFailed(t *testing.T) {
+	database, store := openTerminalTestDB(t)
+	ctx := t.Context()
+	if err := store.PutSetting(ctx, "assistant", map[string]any{
+		"machine_id": "server",
+		"main":       "conv1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const homeDir = "/home/me"
+	const repoRoot = homeDir + "/code/app"
+
+	hub := newPendingLaunchHub(homeDir, repoRoot)
+	for i := range hub.devices {
+		if hub.devices[i].ID == "box" {
+			hub.devices[i].StartIdempotency = true
+		}
+	}
+	hub.mu.Lock()
+	hub.holdAll = true
+	hub.failHeldErr = &rpc.Error{
+		Code:    proto.CodeWorkspaceStartInFlight,
+		Message: "Another task session is already starting in this workspace.",
+	}
+	hub.mu.Unlock()
+	released := false
+	releaseBoth := func() {
+		if !released {
+			released = true
+			close(hub.release)
+		}
+	}
+
+	s := newService(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    safeTestLogf(t),
+	})
+	defer s.Close()
+	defer releaseBoth()
+
+	if _, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{
+		"tasks": []map[string]any{{
+			"title":      "Double workspace_start_in_flight",
+			"goal":       "Last surviving launch must still record start_failed",
+			"role":       "worker",
+			"machine":    "box",
+			"cwd":        repoRoot,
+			"workspace":  map[string]any{"existing": repoRoot, "queue": false},
+			"prompt":     "Run checks",
+			"done_when":  []string{"Checks completed"},
+			"permission": "default",
+		}},
+	}); err != nil {
+		t.Fatalf("task_plan: %v", err)
+	}
+	select {
+	case <-hub.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for first session.start")
+	}
+
+	todoID, _, _, _, found := findTodoByTitle(t, s, "Double workspace_start_in_flight")
+	if !found || todoID == "" {
+		t.Fatal("todo not found")
+	}
+	origRow, err := database.GetTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRun, err := database.ReadTodoRun(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const dupPlanID = "plan_double_reject_ws_inflight"
+	now := time.Now().UTC()
+	dupTasks, err := json.Marshal([]map[string]any{{
+		"title":               "Concurrent reconnect launch",
+		"goal":                "Also rejected by workspace_start_in_flight",
+		"role":                "worker",
+		"machine":             "box",
+		"cwd":                 repoRoot,
+		"workspace":           map[string]any{"existing": repoRoot, "queue": false},
+		"prompt":              "Run checks",
+		"permission":          "default",
+		"todo_id":             todoID,
+		"todo_run":            origRun,
+		"start_op_id":         "op-double-reject",
+		"dispatch_action_key": "act-double-reject",
+		"start_attempt": map[string]any{
+			"idempotency_key": proto.NewStartIdempotencyKey(now),
+			"machine_id":      "box",
+			"launcher":        "claude",
+			"since":           now,
+		},
+		"queue": map[string]any{
+			"attempt":           0,
+			"key":               "machine_reconnect",
+			"queued_at":         origRow.CreatedAt,
+			"next_at":           now.Add(10 * time.Minute),
+			"reason":            "waiting for computer",
+			"reconnect_machine": "box",
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			`INSERT INTO task_plans (id, conversation, tasks, state, has_queue, created_at, updated_at)
+			 VALUES ($1, 'conv1', $2::jsonb, 'started', true, $3, $3)`,
+			dupPlanID, dupTasks, now)
+		return err
+	}); err != nil {
+		t.Fatalf("insert duplicate plan: %v", err)
+	}
+
+	s.NodeConnected(ctx, "box")
+	select {
+	case <-hub.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for second session.start")
+	}
+
+	// Release BOTH session.start RPCs simultaneously with workspace_start_in_flight.
+	releaseBoth()
+
+	waitWorkspaceCond(t, "last surviving launch recorded start_failed and cleared duplicate queue", func() bool {
+		_, startErr, doneAt, agents, ok := findTodoByTitle(t, s, "Double workspace_start_in_flight")
+		if !ok || doneAt == nil || startErr == "" || len(agents) != 0 {
+			return false
+		}
+		var dupHasQueue bool
+		if err := database.QueryRow(ctx, `SELECT COALESCE(has_queue, false) FROM task_plans WHERE id = $1`, dupPlanID).Scan(&dupHasQueue); err != nil {
+			return false
+		}
+		return !dupHasQueue
+	})
+
+	row, err := database.GetTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.DoneAt == nil || row.StartError == "" {
+		t.Fatalf("expected start_failed after double rejection, got DoneAt=%v StartError=%q", row.DoneAt, row.StartError)
+	}
+	st, err := database.ReadTodoState(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.State.ExecutionState != "start_failed" {
+		t.Fatalf("execution_state after double rejection = %q, want start_failed", st.State.ExecutionState)
+	}
+	var dupHasQueue bool
+	if err := database.QueryRow(ctx, `SELECT COALESCE(has_queue, false) FROM task_plans WHERE id = $1`, dupPlanID).Scan(&dupHasQueue); err != nil {
+		t.Fatal(err)
+	}
+	if dupHasQueue {
+		t.Fatal("duplicate plan kept has_queue=true after double rejection")
+	}
+}
+
+// Regression for PR #45363 Non-blocking review #1:
+// In-memory recovery via applyStartFailureLocked must clear DoneBy alongside DoneReason when
+// recovering a start_failed to-do, matching db.TodoRow.ClearStartFailure.
+func TestDelayedAutoLinkRecoveryClearsInMemoryDoneByAndDoneReason(t *testing.T) {
+	database, store := openTerminalTestDB(t)
+	ctx := t.Context()
+	if err := store.PutSetting(ctx, "assistant", map[string]any{
+		"machine_id": "server",
+		"main":       "conv1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const homeDir = "/home/me"
+	const repoRoot = homeDir + "/code/app"
+
+	hub := newPendingLaunchHub(homeDir, repoRoot)
+	hub.mu.Lock()
+	hub.failErr = &rpc.Error{Code: "launcher_failed", Message: "codex exited during startup"}
+	hub.mu.Unlock()
+
+	s1 := newService(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    safeTestLogf(t),
+	})
+	if _, err := runToolJSON(t, s1, "conv1", "task_plan", map[string]any{
+		"tasks": []map[string]any{{
+			"title":      "In-memory DoneBy parity",
+			"goal":       "Clear DoneBy and DoneReason in memory on start_failed recovery",
+			"role":       "worker",
+			"machine":    "box",
+			"cwd":        repoRoot,
+			"workspace":  map[string]any{"existing": repoRoot, "queue": false},
+			"prompt":     "Run checks",
+			"done_when":  []string{"Checks completed"},
+			"permission": "default",
+		}},
+	}); err != nil {
+		t.Fatalf("task_plan: %v", err)
+	}
+	var todoID string
+	waitWorkspaceCond(t, "start_failed persisted with creation run", func() bool {
+		id, startErr, doneAt, _, ok := findTodoByTitle(t, s1, "In-memory DoneBy parity")
+		if ok && doneAt != nil && startErr != "" {
+			todoID = id
+			return true
+		}
+		return false
+	})
+	s1.Close()
+
+	// Seed stale done_by / done_reason on the start_failed row in Postgres so a restarted service
+	// loads both fields into memory before the late creation-id session recovers the to-do.
+	if err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			`UPDATE todos SET done_by = $2, done_reason = 'stale_reason' WHERE id = $1`,
+			todoID, db.DoneByAuto)
+		return err
+	}); err != nil {
+		t.Fatalf("seed done_by/done_reason: %v", err)
+	}
+
+	s2 := newService(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    safeTestLogf(t),
+	})
+	defer s2.Close()
+
+	type todoListItem struct {
+		ID         string     `json:"id"`
+		DoneAt     *time.Time `json:"done_at"`
+		DoneBy     string     `json:"done_by"`
+		DoneReason string     `json:"done_reason"`
+		StartError string     `json:"start_error"`
+		Agents     []struct {
+			SessionID string `json:"session_id"`
+		} `json:"agents"`
+	}
+	findInList := func() (todoListItem, bool) {
+		code, body := resumeHTTPJSON(t, s2, http.MethodGet, "/api/v1/todos", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET /api/v1/todos = %d: %s", code, body)
+		}
+		var resp struct {
+			Todos []todoListItem `json:"todos"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("unmarshal todos: %v", err)
+		}
+		for _, item := range resp.Todos {
+			if item.ID == todoID {
+				return item, true
+			}
+		}
+		return todoListItem{}, false
+	}
+
+	before, ok := findInList()
+	if !ok || before.DoneBy != db.DoneByAuto || before.DoneReason != "stale_reason" || before.DoneAt == nil || before.StartError == "" {
+		t.Fatalf("precondition failed: got %+v", before)
+	}
+
+	sess := proto.Session{
+		SessionID: "sess-late-parity",
+		Title:     "In-memory DoneBy parity",
+		Cwd:       repoRoot,
+		Agent:     "codex",
+		Status:    proto.StatusWorking,
+	}
+	sess.SetCreationID(todoID)
+	s2.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "box", Sessions: []proto.Session{sess}})
+
+	waitWorkspaceCond(t, "delayed auto-link recovered to-do in memory", func() bool {
+		cur, ok := findInList()
+		return ok && cur.DoneAt == nil && cur.StartError == "" && len(cur.Agents) == 1
+	})
+
+	after, ok := findInList()
+	if !ok {
+		t.Fatal("todo missing after delayed recovery")
+	}
+	if after.DoneBy != "" || after.DoneReason != "" {
+		t.Fatalf("in-memory recovery left stale DoneBy/DoneReason: done_by=%q done_reason=%q", after.DoneBy, after.DoneReason)
 	}
 }

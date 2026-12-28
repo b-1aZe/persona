@@ -3,6 +3,7 @@ package startfailure
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -89,13 +90,40 @@ func AutomaticFailureText(lang i18n.Lang, err error, unstartable, overlap, inval
 
 // DuplicateWorkspaceInFlight reports whether a node workspace_start_in_flight refusal came from a
 // duplicate attempt colliding with another active launch or already-linked live agent for the same to-do.
-// ownAdmission is true when the caller itself holds an admissionDispatching slot (claimed queued retry).
-func DuplicateWorkspaceInFlight(planStarting, admissionDispatching int, ownAdmission, otherRetrying, hasOtherActiveAgent bool) bool {
-	own := 0
-	if ownAdmission {
-		own = 1
+// ownPlan is true when the caller itself holds a planTaskStarting slot (startPlanTaskAsync);
+// ownAdmission is true when the caller itself holds an admissionDispatching slot (retryQueuedStart).
+func DuplicateWorkspaceInFlight(planStarting, admissionDispatching int, ownPlan, ownAdmission, otherRetrying, hasOtherActiveAgent bool) bool {
+	wantPlan, wantAdmission := 0, 0
+	if ownPlan {
+		wantPlan = 1
 	}
-	return planStarting > 1 || admissionDispatching > own || otherRetrying || hasOtherActiveAgent
+	if ownAdmission {
+		wantAdmission = 1
+	}
+	return planStarting > wantPlan || admissionDispatching > wantAdmission || otherRetrying || hasOtherActiveAgent
+}
+
+// ChainDrop wraps drop in a once-only function and chains it onto prev.
+func ChainDrop(prev, drop func()) func() {
+	var once sync.Once
+	return func() {
+		once.Do(drop)
+		if prev != nil {
+			prev()
+		}
+	}
+}
+
+// WithDefaultLauncher ensures args carries launcher when args["launcher"] is empty.
+func WithDefaultLauncher(args map[string]string, launcher string) map[string]string {
+	if args["launcher"] != "" {
+		return args
+	}
+	if args == nil {
+		args = map[string]string{}
+	}
+	args["launcher"] = launcher
+	return args
 }
 
 // PlanStartTimeout computes the start deadline including workspace preparation for multi-repo backends.

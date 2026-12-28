@@ -83,21 +83,41 @@ func TestNextStepInFlightAlwaysWaits(t *testing.T) {
 		name         string
 		planStarting int
 		admission    int
+		ownPlan      bool
 		ownAdmission bool
 		otherRetry   bool
 		hasAgent     bool
 		want         bool
 	}{
-		{"single ordinary start", 1, 0, false, false, false, false},
-		{"single queued retry counts itself only", 1, 1, true, false, false, false},
-		{"ordinary start raced by queued retry", 1, 1, false, false, false, true},
-		{"two concurrent starts", 2, 0, false, false, false, true},
-		{"two concurrent queued retries", 2, 2, true, false, false, true},
-		{"unrelated retry claim active", 1, 0, false, true, false, true},
-		{"original already linked live agent", 1, 0, false, false, true, true},
+		{"single ordinary start", 1, 0, true, false, false, false, false},
+		{"single queued retry counts itself only", 1, 1, true, true, false, false, false},
+		{"single reconnect replay counts itself only", 0, 0, false, false, false, false, false},
+		{"single workspace queue start counts itself only", 1, 0, true, false, false, false, false},
+		{"reconnect replay raced with active plan start", 1, 0, false, false, false, false, true},
+		{"ordinary start raced by queued retry", 1, 1, true, false, false, false, true},
+		{"two concurrent starts", 2, 0, true, false, false, false, true},
+		{"two concurrent queued retries", 2, 2, true, true, false, false, true},
+		{"unrelated retry claim active", 1, 0, true, false, true, false, true},
+		{"original already linked live agent", 1, 0, true, false, false, true, true},
 	} {
-		if got := DuplicateWorkspaceInFlight(tc.planStarting, tc.admission, tc.ownAdmission, tc.otherRetry, tc.hasAgent); got != tc.want {
+		if got := DuplicateWorkspaceInFlight(tc.planStarting, tc.admission, tc.ownPlan, tc.ownAdmission, tc.otherRetry, tc.hasAgent); got != tc.want {
 			t.Fatalf("%s: DuplicateWorkspaceInFlight = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestChainDropRunsEachOnce(t *testing.T) {
+	first, second := 0, 0
+	fn := ChainDrop(ChainDrop(nil, func() { first++ }), func() { second++ })
+	fn()
+	fn()
+	if first != 1 || second != 1 {
+		t.Fatalf("ChainDrop ran first=%d second=%d, want 1 and 1", first, second)
+	}
+	if got := WithDefaultLauncher(nil, "codex"); got["launcher"] != "codex" {
+		t.Fatalf("WithDefaultLauncher(nil) = %v, want launcher=codex", got)
+	}
+	if got := WithDefaultLauncher(map[string]string{"launcher": "claude"}, "codex"); got["launcher"] != "claude" {
+		t.Fatalf("WithDefaultLauncher(existing) = %v, want launcher=claude", got)
 	}
 }

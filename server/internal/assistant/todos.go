@@ -2178,10 +2178,8 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	if reopened {
 		reopenedEvent = reopenedDetail(t, row) // before t changes: who had closed it, and when
 	}
-	t.DoneAt = row.DoneAt
-	t.StartError = row.StartError
-	t.DoneBy, t.DoneReason, t.ReopenedAt = row.DoneBy, row.DoneReason, row.ReopenedAt
-	t.ExternalRun = cloneExternalRun(row.ExternalRun)
+	t.applyCompletion(row.DoneAt, row.DoneBy, row.DoneReason, row.StartError)
+	t.ReopenedAt, t.ExternalRun = row.ReopenedAt, cloneExternalRun(row.ExternalRun)
 	t.resetReopenedUserCheck(row.UpdatedAt)
 	if reopened {
 		t.Check = nil // the work it judged is over (task_check.go)
@@ -2694,12 +2692,13 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 	return nil
 }
 
+func (t *Todo) applyCompletion(doneAt *time.Time, doneBy, doneReason, startError string) {
+	t.DoneAt, t.DoneBy, t.DoneReason, t.StartError = doneAt, doneBy, doneReason, startError
+}
 func (b *todoBook) applyStartFailureLocked(t *Todo, doneAt *time.Time, startError string, updatedAt time.Time, stateRevision int64) {
 	b.indexTodoLocked(t, false)
-	t.DoneAt, t.StartError, t.UpdatedAt, t.StateRevision = doneAt, startError, updatedAt, cmp.Or(stateRevision, t.StateRevision)
-	if doneAt == nil {
-		t.DoneReason = ""
-	}
+	t.applyCompletion(doneAt, "", "", startError)
+	t.UpdatedAt, t.StateRevision = updatedAt, cmp.Or(stateRevision, t.StateRevision)
 	b.indexTodoLocked(t, true)
 }
 
