@@ -420,6 +420,26 @@ func (e todoStateEdit) completed() bool {
 	}
 }
 
+// cancelledFailedStart reports whether a legacy failed-start row was cancelled by its supervision review ledger
+// (done_at and start_error set, done_by empty, supervision state "cancelled", and the latest review verdict
+// "cancelled" at or after done_at; docs/assistant/todo-status-sop.md #24264).
+func (r TodoStateRow) cancelledFailedStart() (bool, error) {
+	if r.Legacy.DoneAt == nil || r.Legacy.StartError == "" || r.Legacy.DoneBy != "" || r.SupervisionState != "cancelled" {
+		return false, nil
+	}
+	if len(r.SupervisionReview) == 0 || string(r.SupervisionReview) == "null" {
+		return false, nil
+	}
+	var review struct {
+		Verdict string    `json:"verdict"`
+		At      time.Time `json:"at"`
+	}
+	if err := json.Unmarshal(r.SupervisionReview, &review); err != nil {
+		return false, err
+	}
+	return review.Verdict == "cancelled" && !review.At.IsZero() && !review.At.Before(*r.Legacy.DoneAt), nil
+}
+
 // TodoRun identifies the to-do round and execution attempt a caller observed before starting work.
 type TodoRun = assistantwire.TodoRun
 
@@ -530,11 +550,17 @@ func (d *DB) linkTodoRunTx(ctx context.Context, tx pgx.Tx, id, startError string
 			change.ExecutionState = "running"
 		case "start_failed":
 			if recoverStartFailed {
-				recovered = true
-				change.ExecutionState = "running"
-				cleared := TodoRow{SomedayUntil: legacy.SomedayUntil, SeenAt: legacy.SeenAt, ReopenedAt: legacy.ReopenedAt, AutoSeenUndone: legacy.AutoSeenUndone}
-				cleared.ClearStartFailure(linkedAt)
-				legacy = legacyTodo(&cleared)
+				cancelled, err := edit.row.cancelledFailedStart()
+				if err != nil {
+					return nil, err
+				}
+				if !cancelled {
+					recovered = true
+					change.ExecutionState = "running"
+					cleared := TodoRow{SomedayUntil: legacy.SomedayUntil, SeenAt: legacy.SeenAt, ReopenedAt: legacy.ReopenedAt, AutoSeenUndone: legacy.AutoSeenUndone}
+					cleared.ClearStartFailure(linkedAt)
+					legacy = legacyTodo(&cleared)
+				}
 			}
 		}
 		putOff := handedOver && legacy.SomedayUntil != nil

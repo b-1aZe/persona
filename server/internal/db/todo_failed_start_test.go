@@ -1092,4 +1092,169 @@ func TestLinkTodoAgentForPlanTaskClearsStartFailedButKeepsClosedDone(t *testing.
 			t.Fatalf("nil-run legacy plan unexpectedly gained todo_run: %+v", stored)
 		}
 	})
+
+	t.Run("review_cancelled_failed_start_stays_closed_on_plan_link_and_delayed_autolink", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode string
+		}{
+			{name: "plan_link", mode: "plan_link"},
+			{name: "delayed_autolink", mode: "delayed_autolink"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				todoID := "todo_review_cancel_" + tc.name
+				planID := "plan_review_cancel_" + tc.name
+				if err := d.CreateTodo(ctx, TodoRow{ID: todoID, Title: "Review cancelled failed start", Origin: "conv1", CreatedAt: base, UpdatedAt: base}); err != nil {
+					t.Fatal(err)
+				}
+				run, err := d.QueueTodoRun(ctx, todoID, false, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				queueJSON := json.RawMessage(`{"key":"machine_reconnect","queued_at":"2026-12-19T01:00:00Z","next_at":"2026-12-19T01:30:00Z","claimed":true}`)
+				tasksRaw, err := json.Marshal([]map[string]any{{
+					"todo_id": todoID,
+					"todo_run": map[string]int64{
+						"reopen_epoch": run.ReopenEpoch,
+						"run_epoch":    run.RunEpoch,
+					},
+					"start_attempt": map[string]string{"idempotency_key": "k-cancel"},
+					"queue":         queueJSON,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := d.CreateTaskPlan(ctx, TaskPlanRow{
+					ID: planID, Conversation: "conv1", Tasks: tasksRaw, State: "started", CreatedAt: base, UpdatedAt: base,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				failAt := base.Add(30 * time.Second)
+				if _, err := d.FailTodoForPlanTask(ctx, todoID, "launcher refused", failAt, planID, 0, "k-cancel", &run); err != nil {
+					t.Fatalf("FailTodoForPlanTask: %v", err)
+				}
+
+				// Seed legacy supervision review cancellation at or after the failed start while keeping
+				// done_by empty and done_at/start_error set (docs/assistant/todo-status-sop.md #24264).
+				cancelAt := failAt.Add(15 * time.Second)
+				reviewsJSON, err := json.Marshal([]map[string]any{{
+					"at":      cancelAt,
+					"verdict": "cancelled",
+					"note":    "superseded by supervisor",
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := d.pool.Exec(ctx, `INSERT INTO todo_supervision (todo_id, supervisor, state, round, reviews, updated_at)
+					VALUES ($1, 'conv1', 'cancelled', 1, $2::jsonb, $3)`, todoID, reviewsJSON, cancelAt); err != nil {
+					t.Fatalf("seed legacy cancelled supervision ledger: %v", err)
+				}
+
+				beforeRun := run
+				linkAt := cancelAt.Add(30 * time.Second)
+				sessionID := "sess-late-" + tc.name
+				if tc.mode == "plan_link" {
+					if _, err := d.LinkTodoAgentForPlanTask(ctx, todoID, "box", sessionID, "Late", "/ws/c", "codex", "", "assistant_start", todoID, false, linkAt, planID, 0, "k-cancel", &run); !errors.Is(err, ErrTodoCompleted) {
+						t.Fatalf("LinkTodoAgentForPlanTask(allowDone=false) on review-cancelled failed start = %v, want ErrTodoCompleted", err)
+					}
+					if run != beforeRun {
+						t.Fatalf("caller run mutated on rejected plan link: got %+v, want %+v", run, beforeRun)
+					}
+					// Follow-up allowDone=true attaches the late session for retirement without reopening or clearing start_error.
+					if _, err := d.LinkTodoAgentForPlanTask(ctx, todoID, "box", sessionID, "Late", "/ws/c", "codex", "", "assistant_start", todoID, true, linkAt, planID, 0, "k-cancel", &run); err != nil {
+						t.Fatalf("LinkTodoAgentForPlanTask(allowDone=true) = %v, want nil", err)
+					}
+				} else {
+					inserted, _, err := d.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, todoID, "box", sessionID, "Late", "/ws/c", "codex", "", "assistant_start", todoID, linkAt, &run)
+					if err != nil || !inserted {
+						t.Fatalf("AutoLinkUnlinkedTodoAgentOfDoneTask = (%v, %v), want (true, nil)", inserted, err)
+					}
+				}
+
+				row, err := d.GetTodo(ctx, todoID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if row.DoneAt == nil || row.StartError != "launcher refused" || row.DoneBy != "" {
+					t.Fatalf("review-cancelled failed start was reopened or altered: DoneAt=%v DoneBy=%q StartError=%q", row.DoneAt, row.DoneBy, row.StartError)
+				}
+				gotRun, err := d.ReadTodoRun(ctx, todoID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gotRun != beforeRun {
+					t.Fatalf("run_epoch advanced on review-cancelled failed start: got %+v, want %+v", gotRun, beforeRun)
+				}
+				planRow, err := d.TaskPlan(ctx, planID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stored []struct {
+					Run   *TodoRun        `json:"todo_run"`
+					Queue json.RawMessage `json:"queue"`
+				}
+				if err := json.Unmarshal(planRow.Tasks, &stored); err != nil || len(stored) != 1 {
+					t.Fatalf("unmarshal plan tasks: %v (%s)", err, string(planRow.Tasks))
+				}
+				if stored[0].Run == nil || *stored[0].Run != beforeRun || len(stored[0].Queue) == 0 {
+					t.Fatalf("plan task was rebound/settled on review-cancelled failed start: %+v", stored[0])
+				}
+			})
+		}
+	})
+
+	t.Run("older_cancelled_review_before_failed_start_still_recovers", func(t *testing.T) {
+		const todoID = "todo_old_cancel_then_fail"
+		const planID = "plan_old_cancel_then_fail"
+		if err := d.CreateTodo(ctx, TodoRow{ID: todoID, Title: "Older cancel then new fail", Origin: "conv1", CreatedAt: base, UpdatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		run, err := d.QueueTodoRun(ctx, todoID, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksRaw, err := json.Marshal([]map[string]any{{
+			"todo_id": todoID,
+			"todo_run": map[string]int64{
+				"reopen_epoch": run.ReopenEpoch,
+				"run_epoch":    run.RunEpoch,
+			},
+			"start_attempt": map[string]string{"idempotency_key": "k-newer"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CreateTaskPlan(ctx, TaskPlanRow{
+			ID: planID, Conversation: "conv1", Tasks: tasksRaw, State: "started", CreatedAt: base, UpdatedAt: base,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		oldCancelAt := base.Add(10 * time.Second)
+		failAt := base.Add(60 * time.Second)
+		if _, err := d.FailTodoForPlanTask(ctx, todoID, "transient refusal", failAt, planID, 0, "k-newer", &run); err != nil {
+			t.Fatal(err)
+		}
+		reviewsJSON, err := json.Marshal([]map[string]any{{
+			"at":      oldCancelAt,
+			"verdict": "cancelled",
+			"note":    "old round",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.pool.Exec(ctx, `INSERT INTO todo_supervision (todo_id, supervisor, state, round, reviews, updated_at)
+			VALUES ($1, 'conv1', 'cancelled', 1, $2::jsonb, $3)`, todoID, reviewsJSON, oldCancelAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.LinkTodoAgentForPlanTask(ctx, todoID, "box", "sess-recovered", "Recovered", "/ws/r", "codex", "", "assistant_start", todoID, false, failAt.Add(30*time.Second), planID, 0, "k-newer", &run); err != nil {
+			t.Fatalf("LinkTodoAgentForPlanTask with older cancel review = %v, want nil", err)
+		}
+		row, err := d.GetTodo(ctx, todoID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.DoneAt != nil || row.StartError != "" {
+			t.Fatalf("expected recovery when cancelled review predates DoneAt: DoneAt=%v StartError=%q", row.DoneAt, row.StartError)
+		}
+	})
 }

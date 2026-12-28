@@ -2097,7 +2097,11 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 			if err != nil {
 				return err
 			}
-			if edit.completed() || edit.record.ExecutionState != "start_failed" {
+			cancelled, err := edit.row.cancelledFailedStart()
+			if err != nil {
+				return err
+			}
+			if edit.completed() || edit.record.ExecutionState != "start_failed" || cancelled {
 				return ErrTodoCompleted
 			}
 		}
