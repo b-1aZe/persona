@@ -1141,9 +1141,9 @@ func (d *DB) FailTodoForPlanTask(ctx context.Context, id, startError string, at 
 	return row, err
 }
 
-func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, index int, todoID, attemptKey string, run *TodoRun) error {
+func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, index int, todoID, attemptKey string, run *TodoRun) (bool, error) {
 	if planID == "" {
-		return nil
+		return false, nil
 	}
 	var state string
 	var raw json.RawMessage
@@ -1152,14 +1152,38 @@ func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, in
 		// A missing plan supersedes only a keyed attempt (startAttemptSuperseded): an unkeyed start has no newer
 		// attempt that could settle its to-do, so its definite failure or its link must still land.
 		if attemptKey == "" {
-			return nil
+			return false, nil
 		}
-		return ErrStartAttemptSuperseded
+		return false, ErrStartAttemptSuperseded
 	}
+	if err != nil {
+		return false, err
+	}
+	if err := checkPlanTaskSettlementRaw(state, index, raw, todoID, attemptKey, run); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// rebindPlanTaskRunTx persists the advanced TodoRun on the already-locked started plan task in the
+// same transaction as start_failed -> running recovery so follow-up settlement guards stay aligned.
+func rebindPlanTaskRunTx(ctx context.Context, tx pgx.Tx, planID string, index int, todoID string, run TodoRun) error {
+	raw, err := json.Marshal(run)
 	if err != nil {
 		return err
 	}
-	return checkPlanTaskSettlementRaw(state, index, raw, todoID, attemptKey, run)
+	tag, err := tx.Exec(ctx, `UPDATE task_plans
+		SET tasks = jsonb_set(tasks, ARRAY[$2::integer::text], (tasks->$2::integer) || jsonb_build_object('todo_run', $3::jsonb)),
+			updated_at = clock_timestamp()
+		WHERE id = $1 AND state = 'started' AND tasks->$2::integer->>'todo_id' = $4`,
+		planID, index, raw, todoID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrStartAttemptSuperseded
+	}
+	return nil
 }
 
 func checkPlanTaskSettlementRaw(state string, index int, raw json.RawMessage, todoID, attemptKey string, run *TodoRun) error {
@@ -1200,7 +1224,7 @@ func (d *DB) failTodoTx(ctx context.Context, tx pgx.Tx, id, startError string, a
 		}
 	}
 	if settlement != nil {
-		if err := checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, id, settlement.attemptKey, run); err != nil {
+		if _, err := checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, id, settlement.attemptKey, run); err != nil {
 			return nil, err
 		}
 	}
@@ -2000,13 +2024,16 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 	var releasedTodoIDs []string
 	var committedRun *TodoRun
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		releasedTodoIDs = nil
 		committedRun = nil
 		targetDoneAt, err := lockTodoAgentMembership(ctx, tx, todoID, machineID, sessionID)
 		if err != nil {
 			return err
 		}
+		var planLocked bool
 		if settlement != nil {
-			if err := checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, todoID, settlement.attemptKey, expected); err != nil {
+			planLocked, err = checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, todoID, settlement.attemptKey, expected)
+			if err != nil {
 				return err
 			}
 		}
@@ -2078,7 +2105,15 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 			return err
 		}
 		committedRun, err = d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, expected, false, handedOver, recoverStartFailed)
-		return err
+		if err != nil {
+			return err
+		}
+		if committedRun != nil && expected != nil && planLocked {
+			if err := rebindPlanTaskRunTx(ctx, tx, settlement.planID, settlement.index, todoID, *committedRun); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err

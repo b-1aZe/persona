@@ -49,6 +49,9 @@ func newPendingLaunchHub(home, repoRoot string) *pendingLaunchHub {
 }
 
 func (h *pendingLaunchHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == proto.MethodStartStatus {
+		return json.Marshal(proto.StartStatus{State: proto.StartStatusUnknown})
+	}
 	if p.Method == w.DeviceLaunchersCheck || p.Method == "launcher.check" {
 		return json.Marshal(proto.LauncherCheck{OK: true})
 	}
@@ -637,4 +640,156 @@ func TestGenuineStartFailureRetryAndUserDonePreserved(t *testing.T) {
 			t.Fatalf("user-completed todo lifecycle = %q, want closed", st.State.Lifecycle)
 		}
 	})
+}
+
+// Regression for PR #45363 P1 review (discussion_r5069149835):
+// When a queued/replayed launch with persisted start_attempt, queue, and todo_run recovers a to-do
+// from start_failed -> running on late session.start completion, the started plan's persisted todo_run
+// must be rebound atomically to the new run_epoch so sameStartSettlement accepts the recovered launch
+// and clears start_attempt, queue, and stale error fields cleanly.
+func TestLateOriginalReconnectLaunchRebindsPlanEpochAndClearsAttemptAndQueue(t *testing.T) {
+	database, store := openTerminalTestDB(t)
+	ctx := t.Context()
+	if err := store.PutSetting(ctx, "assistant", map[string]any{
+		"machine_id": "server",
+		"main":       "conv1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const homeDir = "/home/me"
+	const repoRoot = homeDir + "/code/app"
+
+	hub := newPendingLaunchHub(homeDir, repoRoot)
+	for i := range hub.devices {
+		if hub.devices[i].ID == "box" {
+			hub.devices[i].StartIdempotency = true
+		}
+	}
+	// First session.start hits offline -> parks machine_reconnect queue with persisted start_attempt + todo_run.
+	// Second session.start (replayed on NodeConnected) blocks deterministically on hub.entered / hub.release.
+	hub.mu.Lock()
+	hub.failErr = &rpc.Error{Code: devicewire.CodeMachineOffline, Message: "machine offline"}
+	hub.holdNext = true
+	hub.mu.Unlock()
+	released := false
+	releaseStart := func() {
+		if !released {
+			released = true
+			close(hub.release)
+		}
+	}
+
+	s := newService(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    safeTestLogf(t),
+	})
+	defer s.Close()
+	defer releaseStart()
+
+	if _, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{
+		"tasks": []map[string]any{{
+			"title":      "Queued reconnect recovery",
+			"goal":       "Verify atomic plan todo_run rebind on start_failed recovery",
+			"role":       "worker",
+			"machine":    "box",
+			"cwd":        repoRoot,
+			"workspace":  map[string]any{"existing": repoRoot, "queue": false},
+			"prompt":     "Run checks after reconnect",
+			"done_when":  []string{"Checks completed"},
+			"permission": "default",
+		}},
+	}); err != nil {
+		t.Fatalf("task_plan: %v", err)
+	}
+
+	type storedTask struct {
+		TodoID       string          `json:"todo_id"`
+		StartOpID    string          `json:"start_op_id"`
+		Error        string          `json:"error"`
+		Run          *db.TodoRun     `json:"todo_run"`
+		StartAttempt json.RawMessage `json:"start_attempt"`
+		Queue        *struct {
+			Key     string `json:"key"`
+			Claimed bool   `json:"claimed"`
+		} `json:"queue"`
+	}
+	loadStartedPlanTask := func(todoID string) (planID string, task storedTask, hasQueue bool, ok bool) {
+		var tasksRaw json.RawMessage
+		err := database.QueryRow(ctx, `SELECT id, tasks, COALESCE(has_queue, false) FROM task_plans
+			WHERE conversation = 'conv1' AND state = 'started'
+			  AND tasks @> jsonb_build_array(jsonb_build_object('todo_id', $1::text))
+			ORDER BY created_at DESC LIMIT 1`, todoID).Scan(&planID, &tasksRaw, &hasQueue)
+		if err != nil {
+			return "", storedTask{}, false, false
+		}
+		var tasks []storedTask
+		if err := json.Unmarshal(tasksRaw, &tasks); err != nil || len(tasks) == 0 {
+			return "", storedTask{}, false, false
+		}
+		return planID, tasks[0], hasQueue, true
+	}
+
+	var todoID, planID string
+	var beforeRun db.TodoRun
+	waitWorkspaceCond(t, "reconnect queue and start_attempt persisted on plan", func() bool {
+		id, _, _, _, found := findTodoByTitle(t, s, "Queued reconnect recovery")
+		if !found || id == "" {
+			return false
+		}
+		pid, pt, hasQueue, ok := loadStartedPlanTask(id)
+		if !ok || pt.Run == nil || len(pt.StartAttempt) == 0 || pt.Queue == nil || pt.Queue.Key != "machine_reconnect" || pt.Queue.Claimed || !hasQueue {
+			return false
+		}
+		todoID, planID, beforeRun = id, pid, *pt.Run
+		return true
+	})
+
+	// Trigger reconnect replay: dispatchReconnectStart claims queue and blocks inside session.start.
+	s.NodeConnected(ctx, "box")
+	select {
+	case <-hub.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for replayed session.start after NodeConnected")
+	}
+
+	// Verify queue is claimed while session.start is in flight, then mark the todo start_failed.
+	if _, pt, _, ok := loadStartedPlanTask(todoID); !ok || pt.Queue == nil || !pt.Queue.Claimed {
+		t.Fatalf("expected claimed reconnect queue while in-flight, got ok=%v task=%+v", ok, pt)
+	}
+	if _, err := database.FailTodo(ctx, todoID, "Another task session is already starting in this workspace.", time.Now().UTC(), &beforeRun); err != nil {
+		t.Fatalf("FailTodo while reconnect launch in flight: %v", err)
+	}
+
+	// Release the in-flight session.start: recovery must link the session, advance run_epoch, rebind
+	// the persisted plan's todo_run atomically, and let patchSettlementTask clear start_attempt + queue.
+	releaseStart()
+	waitWorkspaceCond(t, "recovered session linked and plan start_attempt/queue cleared", func() bool {
+		_, startErr, doneAt, agents, ok := findTodoByTitle(t, s, "Queued reconnect recovery")
+		if !ok || doneAt != nil || startErr != "" || len(agents) != 1 {
+			return false
+		}
+		_, pt, hasQueue, pok := loadStartedPlanTask(todoID)
+		return pok && pt.Queue == nil && !hasQueue && len(pt.StartAttempt) == 0 && pt.StartOpID == ""
+	})
+
+	dbRun, err := database.ReadTodoRun(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRun := db.TodoRun{ReopenEpoch: beforeRun.ReopenEpoch, RunEpoch: beforeRun.RunEpoch + 1}
+	if dbRun != wantRun {
+		t.Fatalf("DB todo run after recovery = %+v, want %+v", dbRun, wantRun)
+	}
+	gotPlanID, pt, hasQueue, ok := loadStartedPlanTask(todoID)
+	if !ok || gotPlanID != planID {
+		t.Fatalf("started plan %s missing after recovery: ok=%v got=%q", planID, ok, gotPlanID)
+	}
+	if pt.Run == nil || *pt.Run != wantRun {
+		t.Fatalf("persisted plan todo_run after recovery = %+v, want %+v", pt.Run, wantRun)
+	}
+	if pt.Queue != nil || hasQueue || len(pt.StartAttempt) != 0 || pt.StartOpID != "" || pt.Error != "" {
+		t.Fatalf("stale settlement state left in plan after recovery: task=%+v hasQueue=%v", pt, hasQueue)
+	}
 }
