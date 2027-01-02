@@ -44,7 +44,7 @@ func TestCanWaitDecisionVisibleWithoutPushWithOrWithoutBriefing(t *testing.T) {
 }
 
 func TestCanWaitDecisionBoardAgreesWithVisibleProjection(t *testing.T) {
-	row := listedTodo{stateSection: "can_wait", View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou, CanWait: true}}
+	row := listedTodo{StateSection: "can_wait", View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou, CanWait: true}}
 	section, _ := classifyBoardSection(row)
 	if section != boardSectionNeedsYou {
 		t.Fatalf("canonical decision is buried in %s", section)

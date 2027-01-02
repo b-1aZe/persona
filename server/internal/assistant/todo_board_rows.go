@@ -2,16 +2,16 @@ package assistant
 
 import (
 	"strings"
-	"time"
 
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// The board projection's root side (#15774): the section constants, the options a board read passes, the section a
-// listed to-do files under, its effective direction, and the listed rows as the board's projection reads them. The
-// projection itself is task/workspace's; the functions below keep the names the rest of the root calls it by.
+// The board projection's root side (#15774): the section constants, the options a board read passes and a listed
+// to-do's effective direction. The projection itself is task/workspace's, and todo/readmodel has the section a listed
+// to-do files under and the rows as the projection reads them; the functions below keep the names the rest of the root
+// calls them by.
 
 const (
 	boardSectionNeedsYou      = assistantwire.TodoBoardSectionKeyNeedsYou
@@ -42,30 +42,16 @@ func boardCountsFromSections(sections map[assistantwire.TodoBoardSectionKey]int,
 }
 
 func todoBoardCarried(row, parent listedTodo, parentSection assistantwire.TodoBoardSectionKey) bool {
-	return workspace.Carried(listedBoardRow{&row}, listedBoardRow{&parent}, parentSection)
+	return workspace.Carried(readmodel.BoardRow(&row), readmodel.BoardRow(&parent), parentSection)
 }
 
 func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool {
 	return workspace.OpenSection(section)
 }
 
-// classifyBoardSection maps a listedTodo to a board section and a deterministic
-// sub-section priority, respecting the server-computed todo_view when present.
+// classifyBoardSection maps a listedTodo to a board section and a deterministic sub-section priority.
 func classifyBoardSection(t listedTodo) (section assistantwire.TodoBoardSectionKey, subOrder int) {
-	reviewPending := t.Supervision != nil && t.Supervision.State == todobook.ReviewPending
-	if sec, sub, ok := workspace.ClassifyViewSection(t.stateSection, t.View, t.Cancelled(), reviewPending); ok {
-		return sec, sub
-	}
-	activeAgent := false
-	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil {
-			activeAgent = true
-			break
-		}
-	}
-	needsUser := t.StartError != "" || t.Ask != nil || (t.Supervision != nil && t.Supervision.State == todobook.ReviewNeedsUser)
-	waiting := (t.Supervision != nil && t.Supervision.State == todobook.ReviewParked) || t.Wait != nil || repoGateOpenNonDraftPR(t.RepoGate)
-	return workspace.ClassifyFallbackSection(t.Cancelled(), t.ClosedForGood(), t.SomedayUntil != nil, needsUser, reviewPending, waiting, activeAgent)
+	return t.BoardSection()
 }
 
 // populateTodoEffectiveDirections attaches read-only effective_direction_id and
@@ -92,40 +78,7 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 	return workspace.EffectiveDirections(rows, directions)
 }
 
-func listedBoardRows(items []listedTodo) []workspace.Row {
-	rows := make([]workspace.Row, len(items))
-	for i := range items {
-		rows[i] = listedBoardRow{&items[i]}
-	}
-	return rows
-}
-
-// listedBoardRow is a listed to-do as the board's projection reads it (workspace.Row).
-type listedBoardRow struct{ t *listedTodo }
-
-func (r listedBoardRow) ID() string     { return r.t.ID }
-func (r listedBoardRow) PartOf() string { return r.t.PartOf }
-func (r listedBoardRow) Section() (assistantwire.TodoBoardSectionKey, int) {
-	return classifyBoardSection(*r.t)
-}
-func (r listedBoardRow) Stated() bool                     { return r.t.stateSection != "" }
-func (r listedBoardRow) View() *assistantwire.TodoSummary { return r.t.View }
-func (r listedBoardRow) Quiet() bool                      { return r.t.Quiet }
-func (r listedBoardRow) ItemType() string {
-	if itemType := strings.TrimSpace(r.t.ItemType); itemType != "" {
-		return itemType
-	}
-	return todobook.EffectiveItemType(r.t.Todo, false)
-}
-func (r listedBoardRow) Direction() string                             { return r.t.EffectiveDirectionID }
-func (r listedBoardRow) DirectionName() string                         { return r.t.EffectiveDirectionName }
-func (r listedBoardRow) Project() string                               { return r.t.Project }
-func (r listedBoardRow) ChildSummary() *assistantwire.TodoChildSummary { return r.t.ChildSummary }
-func (r listedBoardRow) ParentTitle() string                           { return r.t.ParentTitle }
-func (r listedBoardRow) CreatedAt() time.Time                          { return r.t.CreatedAt }
-func (r listedBoardRow) Carriable() bool {
-	return workspace.ViewCarriedByParent(r.t.PartOf, r.t.ID, true, false, false, isOutsideDecisionTodo(r.t.ID))
-}
+func listedBoardRows(items []listedTodo) []workspace.Row { return readmodel.BoardRows(items) }
 
 // listedDirectionRow is a listed to-do as its effective direction is resolved (workspace.DirectionRow), its owner as tb
 // reads it.

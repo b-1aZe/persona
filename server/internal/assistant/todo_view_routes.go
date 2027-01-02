@@ -38,18 +38,7 @@ import (
 
 // todosList is GET /api/v1/todos's answer: the rows, each with its view, the list's counts, optional todos_v2 shared
 // blockers and board projection, and the cursor for closed rows beyond the bounded default window.
-type todosList struct {
-	assistantwire.TodoReadMetadata
-	assistantwire.TodoBoardRead
-	assistantwire.TodoClosedWindow
-	Todos  []listedTodo             `json:"todos"`
-	Counts assistantwire.TodoCounts `json:"counts"`
-	// TodoWriteSeq is the write high-water mark this list was read at; clients use it before calling a missing task gone.
-	TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
-	// Partial: an extension's list left out a to-do it cannot be told about yet (todoUntold), which is not one that
-	// was deleted: read the list again later (#12216). Never on a device's list.
-	Partial bool `json:"partial,omitempty"`
-}
+type todosList = readmodel.List
 
 // listedTodos are the to-dos as GET /api/v1/todos lists them, newest created first: each formatted, with its decision
 // review, its ask while one waits (todo_ask.go) and, while open and nobody works on it, why (tasks_orphan.go); with
@@ -82,9 +71,9 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	}
 	list := make([]listedTodo, 0, len(rows))
 	for _, row := range rows {
-		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
+		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), HasChildren: row.HasChildren()})
 	}
-	records.ExtraSteps(list, func(t *listedTodo) string { return t.PartOf }, func(t *listedTodo) string { return t.ID }, func(t *listedTodo) { t.hasChildren = true })
+	records.ExtraSteps(list, func(t *listedTodo) string { return t.PartOf }, func(t *listedTodo) string { return t.ID }, func(t *listedTodo) { t.HasChildren = true })
 	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, true, ids, loc)
 }
 
@@ -103,18 +92,7 @@ func fillHistoricalTodo(r *listedTodo, t *todobook.Todo) bool {
 }
 
 func historicalRows(rows []listedTodo) map[string]todobook.Todo {
-	out := map[string]todobook.Todo{}
-	for _, r := range rows {
-		if r.Historical != nil {
-			r.Agents = r.Historical.Agents
-			out[r.ID] = r.Todo
-		}
-	}
-	return out
-}
-
-func (piece *listedTodo) needsPiecePrerequisites() bool {
-	return piece.PartOf != "" && !(piece.Historical != nil && piece.ClosedForGood())
+	return readmodel.HistoricalRows(rows)
 }
 
 func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, briefs, resultReports, lifecycle bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
@@ -145,9 +123,9 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	// The request-gated pieces' plans are read in one batch before the row pass, so a list never makes one plan query
 	// per piece. Storeless, each id still reads the in-memory plan; a missing plan maps to nil, as loadPlan's
 	// errPlanNotFound did, and another read error keeps failing the whole list.
-	var plans map[string]*TaskPlan
+	var plans map[string]*readmodel.Plan
 	var saved taskapp.SavedPrerequisites
-	if todolist.Any(list, (*listedTodo).needsPiecePrerequisites) {
+	if todolist.Any(list, (*listedTodo).NeedsPiecePrerequisites) {
 		if history == nil {
 			history = historicalRows(list)
 		}
@@ -156,7 +134,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 			return nil, err
 		}
 		saved = taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
-			return list[i].ID, list[i].needsPiecePrerequisites() && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
+			return list[i].ID, list[i].NeedsPiecePrerequisites() && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
 		})
 	}
 	_, cacheBuild := todolist.InputsFromContext(ctx)
@@ -171,21 +149,14 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 				reports = append(reports, piece.ResultReport)
 			}
 		}
-		if piece.needsPiecePrerequisites() {
+		if piece.NeedsPiecePrerequisites() {
 			if root, ok := s.listParent(piece.PartOf, history); ok && root.RequireAcceptedAfter {
 				task := PlanTask{TodoID: piece.ID, RequestGate: root.ID}
 				if piece.PlanID != "" {
 					plan := plans[piece.PlanID]
-					piece.cachedPlan, piece.cachedPlanKnown = plan, true
+					piece.KeepPlan(plan)
 					// Every plan id below was read in the batch; no entry is the not-found case the per-row load had.
-					if plan != nil && plan.State == planStarted {
-						for _, pt := range plan.Tasks {
-							if pt.TodoID == piece.ID && pt.RequestGate == root.ID && pt.OwnerStarted {
-								task.After = pt.After
-								break
-							}
-						}
-					}
+					task.After = plan.OwnerAfter(piece.ID, root.ID)
 				}
 				// An empty array tells clients this piece passed the manager's gate.
 				piece.PrerequisiteBlockers = append([]string{}, s.requestBlockersOf(ctx, task, saved)...)
@@ -227,12 +198,12 @@ func (s *Service) listParent(id string, history map[string]todobook.Todo) (todob
 // RequireAcceptedAfter). It answers every named id, with nil for a plan that does not exist: the same distinction the
 // row pass used to get per id from loadPlan, whose errPlanNotFound read as nil and any other error failed the list.
 // Storeless, the plans still live in memory and each id is read there.
-func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo, history map[string]todobook.Todo) (map[string]*TaskPlan, error) {
+func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo, history map[string]todobook.Todo) (map[string]*readmodel.Plan, error) {
 	ids := make([]string, 0)
 	known := make(map[string]bool)
 	for i := range list {
 		piece := &list[i]
-		if piece.PlanID == "" || !piece.needsPiecePrerequisites() || known[piece.PlanID] {
+		if piece.PlanID == "" || !piece.NeedsPiecePrerequisites() || known[piece.PlanID] {
 			continue
 		}
 		root, ok := s.listParent(piece.PartOf, history)
@@ -242,7 +213,28 @@ func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo, histo
 		known[piece.PlanID] = true
 		ids = append(ids, piece.PlanID)
 	}
-	return s.planReads().byID(ctx, ids)
+	return s.todoReadPlans(ctx, ids)
+}
+
+// todoReadPlans are the plans ids as a read of the to-dos takes them, each made once however many rows share it.
+func (s *Service) todoReadPlans(ctx context.Context, ids []string) (map[string]*readmodel.Plan, error) {
+	plans, err := s.planReads().byID(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*readmodel.Plan, len(plans))
+	for id, p := range plans {
+		if p == nil {
+			continue
+		}
+		items := make([]readmodel.PlanItem, len(p.Tasks))
+		for i := range p.Tasks {
+			t := &p.Tasks[i]
+			items[i] = readmodel.NewPlanItem(t.TodoID, t.RequestGate, t.After).StartedByOwner(t.OwnerStarted).DueByEstimate(t.DueSource == dueAuto)
+		}
+		out[id] = readmodel.NewPlan(p.State == planStarted, items)
+	}
+	return out, nil
 }
 
 // viewed gives every row of list its view at now and answers the list's projection.
@@ -265,10 +257,10 @@ func applyTodoProjection(list []listedTodo, p todoProjection) {
 		list[i].View = &p.views[i]
 		list[i].StateRevision = max(list[i].StateRevision, p.facts[i].StateRevision)
 		list[i].Wait = p.waits[i]
-		list[i].stateSection = p.sections[i]
+		list[i].StateSection = p.sections[i]
 		list[i].PrimaryWait = p.primaryWaits[i]
 		if p.tasks != nil {
-			list[i].taskSummary = &p.tasks[i].summary
+			list[i].TaskSummary = &p.tasks[i].summary
 		}
 	}
 }
@@ -378,8 +370,8 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 				return listedTodo{}, nil, false, err
 			}
 			hierarchy = visible
-			*t.taskSummary = taskview.ShownTo(true, visible, func(row listedTodo) string { return row.ID })(*t.taskSummary)
-			t = t.forExtension()
+			*t.TaskSummary = taskview.ShownTo(true, visible, func(row listedTodo) string { return row.ID })(*t.TaskSummary)
+			t = t.ForExtension()
 		} else {
 			populateTodoParentTitles(hierarchy)
 		}
@@ -537,8 +529,7 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 				progressAt = v.Progress.At
 			}
 		}
-		dueAutoOnly := t.cachedPlan != nil && slices.ContainsFunc(t.cachedPlan.Tasks, func(pt PlanTask) bool { return pt.TodoID == t.ID && pt.DueSource == dueAuto })
-		overviewdigest.ApplyDigestItemHydration(&item, section, t.StartWaiting, t.WaitingKind, supState, t.hasChildren, dueAutoOnly,
+		overviewdigest.ApplyDigestItemHydration(&item, section, t.StartWaiting, t.WaitingKind, supState, t.HasChildren, t.DueFromEstimate(),
 			t.Ask != nil, strings.HasPrefix(t.ID, "todo_od_") && s.accept.OutsideWaits(t.ID),
 			t.Supervision != nil && t.Supervision.State == todobook.ReviewPending && t.Supervision.Progress != nil && t.Supervision.Progress.Kind == "done", progressAt, criteria, in.Now)
 		in.Items = append(in.Items, item)

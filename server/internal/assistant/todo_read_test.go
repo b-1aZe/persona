@@ -1,12 +1,14 @@
 package assistant
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,4 +44,17 @@ func requireOpenFailedStart(t *testing.T, todo todobook.Todo) {
 	if tr := placeForTest(listedTodo{Todo: todo}, noSessions, time.Now()); tr.Section != triageWaiting || tr.Rule != ruleFailedStart {
 		t.Fatalf("an unsupervised failed start = %+v, want waiting / failed_start", tr)
 	}
+}
+
+// The names the root's tests call a page's parts by.
+const (
+	todoPageBudgetBytes = 3 << 20 // what a page of todo/readmodel holds
+	todoFieldsFull      = readmodel.FieldsFull
+)
+
+type todoPage = readmodel.Page
+
+func todoPageOf(list []listedTodo, limit int, after *todoPageCursor, fields string) (page []json.RawMessage, next string, hasMore, oversized bool) {
+	got := readmodel.PageOf(list, assistantwire.TodoCounts{}, nil, limit, after, fields)
+	return got.Todos, got.NextCursor, got.HasMore, got.Oversized
 }

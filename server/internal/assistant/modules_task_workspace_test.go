@@ -372,7 +372,7 @@ func TestTaskWorkspaceTerminalSectionUsesCorePhase(t *testing.T) {
 		{assistantwire.CoreTaskPhaseCancelled, boardSectionNeedsYou, boardSectionCancelled},
 		{assistantwire.CoreTaskPhaseNeedsYou, boardSectionNeedsYou, boardSectionNeedsYou},
 	} {
-		row := listedTodo{stateSection: string(tc.before)}
+		row := listedTodo{StateSection: string(tc.before)}
 		applyWorkspaceTerminalSection(&row, tc.phase)
 		if section, _ := classifyBoardSection(row); section != tc.want {
 			t.Errorf("Core %s and v2 %s: workspace section = %s, want %s", tc.phase, tc.before, section, tc.want)

@@ -1,10 +1,13 @@
 package schedule
 
 import (
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"pgregory.net/rapid"
 )
 
 func TestMissedRunsTimeAndAppendOrder(t *testing.T) {
@@ -14,6 +17,9 @@ func TestMissedRunsTimeAndAppendOrder(t *testing.T) {
 		runs []ScheduleRun
 		want int
 	}{
+		{"normal expiry", []ScheduleRun{{At: since, Status: RunSkipped, Ended: true}}, 0},
+		{"failed final run", []ScheduleRun{{At: since, Status: RunFailed, Ended: true}}, 1},
+		{"unexpected skip", []ScheduleRun{{At: since, Status: RunSkipped}}, 1},
 		{"at boundary", []ScheduleRun{{At: since, Status: RunFailed}}, 1},
 		{"before boundary", []ScheduleRun{{At: since.Add(-time.Second), Status: RunFailed}}, 0},
 		{"equal time later success", []ScheduleRun{{At: since, Status: RunFailed}, {At: since, Status: RunOK}}, 0},
@@ -40,6 +46,7 @@ func TestMissedRunsRecoveryBoundaries(t *testing.T) {
 		later ScheduleRun
 		want  int
 	}{
+		{"expiry does not recover a failure", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunSkipped, Ended: true}, 1},
 		{"confirmed automatic success", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunOK, Phase: assistantwire.ScheduleSucceeded}, 0},
 		{"confirmed manual success also recovers the history", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunOK, Phase: assistantwire.ScheduleSucceeded, Manual: true}, 0},
 		{"unconfirmed success does not recover", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunOK, Phase: assistantwire.ScheduleUnconfirmed}, 1},
@@ -53,6 +60,72 @@ func TestMissedRunsRecoveryBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMissedRunsRapid(t *testing.T) {
+	since := time.Unix(100, 0).UTC()
+	hidden := map[string]struct{}{"module": {}}
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(1, 24).Draw(rt, "length")
+		runs := make([]ScheduleRun, n)
+		order := make([]int, n)
+		for i := range runs {
+			order[i] = i
+			// Keep unsuppressed attempts common while allowing every combination.
+			flags := rapid.IntRange(0, 15).Draw(rt, "flags")
+			if rapid.Bool().Draw(rt, "plain") {
+				flags = 0
+			}
+			runs[i] = ScheduleRun{
+				ID:     strconv.Itoa(i),
+				RefID:  rapid.SampledFrom([]string{"job", "other", "module"}).Draw(rt, "task"),
+				At:     since.Add(time.Duration(rapid.IntRange(-1, 2).Draw(rt, "offset"))),
+				Status: rapid.SampledFrom([]string{RunFailed, RunSkipped, RunOK}).Draw(rt, "status"),
+				Ended:  rapid.Bool().Draw(rt, "ended"),
+				Phase: rapid.SampledFrom([]assistantwire.ScheduleRunPhase{"", assistantwire.ScheduleSucceeded,
+					assistantwire.ScheduleFailed, assistantwire.ScheduleSkipped, assistantwire.ScheduleAccepted,
+					assistantwire.ScheduleRunning, assistantwire.ScheduleUnconfirmed}).Draw(rt, "phase"),
+				Manual: flags&1 != 0, ConditionSkipped: flags&2 != 0,
+				OwnerSkipped: flags&4 != 0, BackoffSkipped: flags&8 != 0,
+			}
+		}
+
+		// Replay in time order, breaking ties by append order. A confirmed
+		// success clears only its own task's outstanding misses.
+		slices.SortStableFunc(order, func(i, j int) int { return runs[i].At.Compare(runs[j].At) })
+		pending := make(map[string][]int)
+		for _, i := range order {
+			r := runs[i]
+			if r.At.Before(since) || r.RefID == "module" || r.Phase.Unresolved() {
+				continue
+			}
+			switch r.Status {
+			case RunOK:
+				delete(pending, r.RefID)
+			case RunFailed, RunSkipped:
+				if r.Status == RunSkipped && r.Ended {
+					continue
+				}
+				if !r.Manual && !r.ConditionSkipped && !r.OwnerSkipped && !r.BackoffSkipped {
+					pending[r.RefID] = append(pending[r.RefID], i)
+				}
+			}
+		}
+		var want []int
+		for _, ids := range pending {
+			want = append(want, ids...)
+		}
+		slices.Sort(want)
+		got := missedRuns(runs, since, hidden)
+		if len(got) != len(want) {
+			rt.Fatalf("got %d misses, want indices %v", len(got), want)
+		}
+		for i, index := range want {
+			if got[i].ID != runs[index].ID {
+				rt.Fatalf("miss %d: got ID %q, want index %d", i, got[i].ID, index)
+			}
+		}
+	})
 }
 
 func TestNeverRunCalendarEvaluatesOccurrenceAfterArming(t *testing.T) {

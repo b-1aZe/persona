@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/todopush"
@@ -595,7 +596,7 @@ func (s *Service) todoRoutes() {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
 			return
 		}
-		fields, err := todolist.ParseFields(query, todoFieldsFull, todoFieldsList, todoFieldsNotes)
+		fields, err := todolist.ParseFields(query, readmodel.FieldsFull, readmodel.FieldsList, readmodel.FieldsNotes)
 		if err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeInvalidTodoFields, err)
 			return
@@ -720,22 +721,7 @@ func (s *Service) todoRoutes() {
 				TodoWriteSeq:     revision.Rows(),
 				Partial:          partial,
 			}
-			switch fields {
-			case todoFieldsList:
-				rows := make([]todoListRow, len(list))
-				for i := range list {
-					rows[i] = list[i].listRow()
-				}
-				apierr.WriteJSON(w, projectedTodosList{todosList: response, Todos: rows})
-			case todoFieldsNotes:
-				rows := make([]todoNotesRow, len(list))
-				for i := range list {
-					rows[i] = list[i].notesRow()
-				}
-				apierr.WriteJSON(w, notesTodosList{todosList: response, Todos: rows})
-			default:
-				apierr.WriteJSON(w, response)
-			}
+			apierr.WriteJSON(w, response.As(fields))
 		})
 	})
 	s.handle("GET /api/v1/todos/revision", s.todoRevisionRead)

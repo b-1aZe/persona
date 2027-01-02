@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/localimage"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -49,25 +50,10 @@ var (
 
 // todoVisualEvidence is the sanitized client-facing visual evidence payload exposed on todoAsk.
 // It deliberately omits raw local filesystem paths, machine IDs, and internal upload error markers.
-type todoVisualEvidence struct {
-	Screenshots []todoVisualScreenshot       `json:"screenshots,omitempty"`
-	Metrics     []acceptance.VisualMetricRow `json:"metrics,omitempty"`
-	Links       []todobook.VisualLink        `json:"links,omitempty"`
-}
-
-// todoVisualScreenshot is one sanitized screenshot entry exposed to Web/App clients.
-type todoVisualScreenshot struct {
-	ImageURL   string `json:"image_url,omitempty"`
-	FileIndex  int    `json:"-"`
-	Label      string `json:"label,omitempty"`
-	Caption    string `json:"caption,omitempty"`
-	ImgKey     string `json:"img_key,omitempty"`
-	PreviewURL string `json:"preview_url,omitempty"`
-	// Unavailable marks a screenshot whose bytes are deterministically rejected (path outside the
-	// allowed roots, unreadable, too large or wrong type): clients render an "image unavailable"
-	// marker instead of an empty image slot. It never carries a path or machine id.
-	Unavailable bool `json:"unavailable,omitempty"`
-}
+type (
+	todoVisualEvidence   = readmodel.VisualEvidence
+	todoVisualScreenshot = readmodel.VisualScreenshot
+)
 
 // taskReviewVisualRejectionNotice names deterministic rejects; the stored ask wins, and an unprepared clone is classified read-only.
 func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t todobook.Todo, fallback *acceptance.VisualEvidence) string {
