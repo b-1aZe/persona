@@ -297,6 +297,7 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 }
 
 type taskExecutionEdit struct {
+	mainEdit func(Task) bool
 	revision int64
 	record   *models.ModelRecord
 }
@@ -677,6 +678,9 @@ func (c *Component) commitTaskExecutionEdit(ctx context.Context, before *Task, t
 		return models.ErrModelConflict
 	}
 	if before != nil {
+		if edit.mainEdit != nil && !edit.mainEdit(sc.Tasks[i]) {
+			return errRoutineEditor
+		}
 		if err := MergeTaskEditRuntime(&task, *before, sc.Tasks[i]); err != nil {
 			return err
 		}

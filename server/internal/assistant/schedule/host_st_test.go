@@ -296,7 +296,9 @@ func (h *modelsHostST) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 // Settings is the root's modelSettings (profile.go): the effective settings, with no main machine, permission mode,
 // limit fallbacks or collaboration roles saved.
 func (h *modelsHostST) Settings(ctx context.Context) models.SettingsView {
-	v := h.schedule.host.(*hostST).effective(ctx)
+	v := h.schedule.host.(interface {
+		effective(context.Context) struct{ Main, MachineID, Launcher string }
+	}).effective(ctx)
 	return models.NewSettingsView(v.MachineID, v.Main, v.MachineID, v.Launcher, "", nil, false)
 }
 

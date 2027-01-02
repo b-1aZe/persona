@@ -1877,6 +1877,33 @@ func routineCallerMatchesOrigin(machine, self string, task Task, runVerified boo
 	return false
 }
 
+type mainRoutineEditor interface {
+	MainRoutineEditor(machine, self, originMachine, originSession string) bool
+}
+
+var errRoutineEditor = errors.New("this conversation cannot change the routine's prompt or execution")
+
+// A main edit grants no creator authority to the main conversation or future runs.
+func (s *Component) mainRoutineEdit(ctx context.Context, machine, self string, task Task) bool {
+	if requestrole.NotOwner(ctx) || requestrole.Outward(ctx) || requestrole.Visitor(ctx) != "" ||
+		task.TodoID != "" || task.Space != "" || task.Visitor || task.DMVisitor != "" || task.hasModuleOwner() || !task.agentMode() ||
+		(!task.Calendar() && task.Repeat != RepeatInterval) {
+		return false
+	}
+	// Built-ins and client-created routines have neither a conversation creator nor a legacy source.
+	if task.OriginSessionID == "" && (task.CreatedBy != "" || task.SessionID != "") {
+		return false
+	}
+	// The transcript read cannot hold this lock. Catch a round or watch wake that
+	// began while the edit waited for the model and schedule locks.
+	now := s.scheduleNow()
+	if _, waking := s.activeExternalWatchWake(machine, self, now); waking || s.handedOver(self) || len(s.sched.liveRoundsLocked(machine, self, now)) != 0 {
+		return false
+	}
+	h, ok := s.host.(mainRoutineEditor)
+	return ok && h.MainRoutineEditor(machine, self, task.OriginMachineID, task.OriginSessionID)
+}
+
 // ToolScheduleRoutine adds a daily task from a conversation ("give me a morning briefing at 9 every day"), or changes one by id.
 func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a routineEditArgs
@@ -1914,7 +1941,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if a.Cron != "" && (a.Time != "" || a.Weekdays != nil) {
 		return "", errors.New("cron replaces time and weekdays: give either cron, or time (and weekdays)")
 	}
-	space, _ := s.selfSpace(ctx, self) // a new routine runs in the space it was asked from (docs/assistant/health.md)
+	space, spaceKnown := s.selfSpace(ctx, self) // a new routine runs in the space it was asked from (docs/assistant/health.md)
 	var push *string
 	if a.Push != nil {
 		p, err := pushArg(*a.Push)
@@ -2124,7 +2151,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 
 	// Prepare and validate the candidate task before showing any confirmation card
 	// so invalid arguments, missing IDs, or owner-only restrictions fail immediately.
-	mayBeMain := s.mayBeMainNow(ctx)
 	runOriginVerified := false
 	if a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
 		runOriginVerified = s.VerifiedRunTaskFor(ctx, machine, self, a.ID)
@@ -2132,10 +2158,12 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	// Verify owner provenance and external-content cleanliness before taking the schedule lock: the check reads
 	// the transcript and takes the component lock itself (#51797).
 	ownerTurnClean := s.ownerTurnCleanForWrite(ctx, machine, self)
+	mayBeMain := s.mayBeMainNow(ctx)
 	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
 		return "", err
 	}
+	var mainEdit func(Task) bool
 	var old, candidate Task
 	hasOld := false
 	newID := ""
@@ -2161,8 +2189,11 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			return "", ErrTaskSelectionsOwner
 		}
 		if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, old, runOriginVerified) {
-			sc.Mu.Unlock()
-			return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
+			mainEdit = func(t Task) bool { return s.mainRoutineEdit(ctx, machine, self, t) }
+			if a.TodoID != nil || !a.UserRequested || !ownerTurnClean || !spaceKnown || space != "" || !mainEdit(old) {
+				sc.Mu.Unlock()
+				return "", errRoutineEditor
+			}
 		}
 		candidate, err = applyRoutineArgs(ctx, old, false, now, mayBeMain)
 		sc.Mu.Unlock()
@@ -2185,7 +2216,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	// Validate the destination and model together, before approval, against the
 	// same model revision we will commit. Never resolve against the old machine.
 	var execution taskExecutionEdit
-	if a.ExecutionMachineID != nil {
+	// Main edits must not save a model separately after releasing the task lock.
+	atomicExecution := a.ExecutionMachineID != nil || mainEdit != nil && (hasTaskModel(a.Launcher, a.Model, a.Effort) || nonEmpty(tier))
+	if atomicExecution {
 		raw := make(map[string]json.RawMessage)
 		for key, value := range map[string]*string{
 			"execution_machine_id": a.ExecutionMachineID, "launcher": a.Launcher,
@@ -2204,7 +2237,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			return "", err
 		}
 	}
-	if a.ExecutionMachineID == nil && nonEmpty(tier) {
+	if !atomicExecution && nonEmpty(tier) {
 		if _, err := s.ResolveTaskTier(ctx, *tier, s.TaskMachine(ctx, candidate), true); err != nil {
 			return "", err
 		}
@@ -2219,11 +2252,19 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	}
 
 	isDraftPage := pageTarget != nil && pageTarget.Draft()
+	// Transcript verification takes the schedule lock. Run it before the final lock acquisition.
+	verifyMainTurn := func(ctx context.Context) bool {
+		currentSpace, known := s.selfSpace(ctx, self)
+		return known && currentSpace == "" && s.ownerTurnCleanForWrite(ctx, machine, self)
+	}
 	commitRoutine := func(applyCtx context.Context) (string, error) {
 		applyNow := time.Now()
+		if mainEdit != nil && !atomicExecution && !verifyMainTurn(applyCtx) {
+			return "", errRoutineEditor
+		}
 		applyMayBeMain := s.mayBeMainNow(applyCtx)
 		commitRunOriginVerified := false
-		if a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
+		if mainEdit == nil && a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
 			commitRunOriginVerified = s.VerifiedRunTaskFor(applyCtx, machine, self, a.ID)
 		}
 		sc, lockErr := s.LockedSchedule(applyCtx)
@@ -2258,9 +2299,14 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				sc.Mu.Unlock()
 				return "", ErrTaskSelectionsOwner
 			}
-			if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, prev, commitRunOriginVerified) {
+			if mainEdit != nil {
+				if !mainEdit(prev) || !sameTaskDefinition(prev, old) || prev.OriginMachineID != old.OriginMachineID || prev.OriginSessionID != old.OriginSessionID {
+					sc.Mu.Unlock()
+					return "", errRoutineEditor
+				}
+			} else if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, prev, commitRunOriginVerified) {
 				sc.Mu.Unlock()
-				return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
+				return "", errRoutineEditor
 			}
 			if unchangedRunIf && !sameRoutineCheck(prev.RunIf, runIf) {
 				sc.Mu.Unlock()
@@ -2285,6 +2331,10 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", applyErr
 			}
 		}
+		if mainEdit != nil && atomicExecution {
+			// Model validation can pin the machine. Include that destination in the trust fingerprint.
+			t.ExecutionMachineID = candidate.ExecutionMachineID
+		}
 		// Tool writes attest the prompt/location only from a verified clean owner turn; stamp before copying t into
 		// the tasks slice, which stores task values.
 		if (i < 0 || ownerConfigChanged(prev, t)) && ownerTurnClean {
@@ -2297,13 +2347,19 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			tasks[i] = t
 		}
 		var saveErr error
-		if a.ExecutionMachineID != nil || nonEmpty(tier) {
+		if atomicExecution || nonEmpty(tier) {
 			sc.Mu.Unlock()
 			var before *Task
 			if i >= 0 {
 				before = &prev
 			}
-			if a.ExecutionMachineID != nil {
+			if atomicExecution {
+				if mainEdit != nil {
+					if !verifyMainTurn(applyCtx) {
+						return "", errRoutineEditor
+					}
+					execution.mainEdit = mainEdit
+				}
 				saveErr = s.commitTaskExecutionEdit(applyCtx, before, t, execution)
 			} else {
 				saveErr = s.saveToolTier(applyCtx, before, t)
@@ -2315,7 +2371,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		if saveErr != nil {
 			return "", saveErr
 		}
-		if a.ExecutionMachineID == nil && !nonEmpty(tier) {
+		if !atomicExecution && !nonEmpty(tier) {
 			saveErr = s.SetTaskModel(applyCtx, t.ID, a.Launcher, a.Model, a.Effort)
 		}
 		if saveErr != nil {

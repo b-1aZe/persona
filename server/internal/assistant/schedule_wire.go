@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
@@ -510,6 +511,24 @@ func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bo
 		return true
 	}
 	return s.schedule().QuietTaskOwnFinish(ctx, sess)
+}
+
+// MainRoutineEditor runs under the schedule lock. Use only the fresh profile loaded
+// by knownMain, never a last-good fallback or a pending main switch.
+func (h scheduleHost) MainRoutineEditor(machine, self, originMachine, originSession string) bool {
+	v, ok := settings.ProfileValue(h.s.prefs.profile.Fresh(false))
+	if !ok || self == "" || machine == "" || v.Main != self || v.MainMachineID != machine {
+		return false
+	}
+	if originSession == "" || originMachine == "" {
+		return originSession == "" && originMachine == ""
+	}
+	for _, f := range v.Former {
+		if f.MachineID == originMachine && f.SessionID == originSession {
+			return true
+		}
+	}
+	return false
 }
 
 // knownMain is the main conversation's id, and whether the settings could be read to say: a read that failed is not

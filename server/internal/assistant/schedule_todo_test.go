@@ -513,6 +513,12 @@ func TestScheduledTodoEditsKeepOrExplicitlyClearAssociation(t *testing.T) {
 	task := todoProgressTask(todo.ID)
 	task.At = time.Now().Add(time.Hour)
 	task.TodoProgress = &schedule.ScheduleTodoProgress{Run: "previous", NoProgress: 1}
+	// Supervising the parent alone does not authorize changing an unattributed routine.
+	setTasks(s, task)
+	if _, err := runJSON(t, s, "conv1", "schedule_routine", map[string]any{"id": task.ID, "title": "Renamed", "user_requested": true}); err == nil {
+		t.Fatal("parent supervision substituted for routine origin")
+	}
+	task.OriginMachineID, task.OriginSessionID = "server", "conv1"
 	setTasks(s, task)
 	if _, err := runJSON(t, s, "conv1", "schedule_routine", map[string]any{"id": task.ID, "title": "Renamed", "user_requested": true}); err != nil {
 		t.Fatal(err)
