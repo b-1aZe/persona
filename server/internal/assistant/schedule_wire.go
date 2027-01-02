@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/post"
@@ -17,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
@@ -33,7 +33,7 @@ func (s *Service) schedule() *schedule.Component {
 	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
 	}
-	host := scheduleHost{s, s, s, s, s}
+	host := scheduleHost{s, s, s, s, mainchat.FreshSelection(&s.prefs.profile, Settings.mainSelection), s}
 	c := schedule.NewWithFeatures(host, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine,
 		schedule.WithWaits(cardWaits{s}, &s.questions, s.fleetOn),
 		schedule.WithConversationWaits(host),
@@ -75,13 +75,9 @@ func (s *Service) schedule() *schedule.Component {
 			s.retargetFormerMainTask),
 		schedule.WithSpacePrivacy(s.crossSpaceDenied, s.selfSpace, s.exitRedacts, s.redactedNotice, s.confirmOutboundOrErr),
 		schedule.WithSpaceWorkspace(s.prepareSpace, s.spaceCwd, s.checkSpaceTaskCwd),
-		schedule.WithSettingsQueries(
-			s.settingsMachineID,
-			s.knownMain,
+		schedule.WithSettingsQueries(s.settingsMachineID, s.knownMain,
 			func(ctx context.Context) string { return s.settings(ctx).Permissions.DefaultMode() },
-			s.missingAssistantMachine,
-			s.scheduleFailureTarget,
-		),
+			s.missingAssistantMachine, s.scheduleFailureTarget),
 		schedule.WithQuietArchive(func(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
 			return s.archive().CheckQuiet(ctx, s.store(), s.supervisors(ctx), s.Session, machine, sid, rev, updated)
 		}),
@@ -98,6 +94,7 @@ type scheduleHost struct {
 	platform.Routes
 	platform.SessionLookup
 	platform.Request
+	mainchat.SelectionReader
 	s *Service
 }
 
@@ -511,24 +508,6 @@ func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bo
 		return true
 	}
 	return s.schedule().QuietTaskOwnFinish(ctx, sess)
-}
-
-// MainRoutineEditor runs under the schedule lock. Use only the fresh profile loaded
-// by knownMain, never a last-good fallback or a pending main switch.
-func (h scheduleHost) MainRoutineEditor(machine, self, originMachine, originSession string) bool {
-	v, ok := settings.ProfileValue(h.s.prefs.profile.Fresh(false))
-	if !ok || self == "" || machine == "" || v.Main != self || v.MainMachineID != machine {
-		return false
-	}
-	if originSession == "" || originMachine == "" {
-		return originSession == "" && originMachine == ""
-	}
-	for _, f := range v.Former {
-		if f.MachineID == originMachine && f.SessionID == originSession {
-			return true
-		}
-	}
-	return false
 }
 
 // knownMain is the main conversation's id, and whether the settings could be read to say: a read that failed is not

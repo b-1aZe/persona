@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
 // maxFormer is how many earlier main conversations the assistant's machine keeps listing however quiet.
@@ -48,6 +49,37 @@ func (s Selection) Machine() string                        { return s.machine }
 func (s Selection) Revision() string                       { return s.revision }
 func (s Selection) RotatedFrom() *assistantwire.SessionRef { return s.rotatedFrom }
 func (s Selection) Former() []Former                       { return slices.Clone(s.former) }
+
+// SelectionReader reads the current route without taking a storage lock.
+type SelectionReader func() Selection
+
+// FreshSelection runs under the schedule lock. Never authorize a write from
+// a stale profile or while a main switch is pending.
+func FreshSelection[T any](cache *settings.ProfileCache[settingshape.Preserving[T]], selection func(T) Selection) SelectionReader {
+	return func() Selection {
+		v, ok := settings.ProfileValue(cache.Fresh(false))
+		if !ok {
+			return Selection{}
+		}
+		return selection(v)
+	}
+}
+
+func (read SelectionReader) MainRoutineEditor(machine, self, originMachine, originSession string) bool {
+	s := read()
+	if self == "" || machine == "" || s.main != self || s.machine != machine {
+		return false
+	}
+	if originSession == "" || originMachine == "" {
+		return originSession == "" && originMachine == ""
+	}
+	for _, f := range s.former {
+		if f.machine == originMachine && f.session == originSession {
+			return true
+		}
+	}
+	return false
+}
 
 // stamp binds seed to the current route as well, in case an older writer preserves unknown fields.
 func (s Selection) stamp(seed string) string {

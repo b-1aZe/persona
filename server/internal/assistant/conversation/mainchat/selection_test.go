@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
 var (
@@ -113,4 +114,28 @@ func TestPutAwayListsFormerOnesNewestFirst(t *testing.T) {
 	if again.rotatedFrom == nil || again.rotatedFrom.SessionID != "m5" || !slices.Equal(s.former, kept) {
 		t.Errorf("rotated: %+v, before %+v", again.rotatedFrom, s.former)
 	}
+}
+
+func TestMainRoutineEditorRequiresFreshSelection(t *testing.T) {
+	var cache settings.ProfileCache[settingshape.Preserving[Selection]]
+	profile := settingshape.Preserving[Selection]{}.With(current)
+	read := FreshSelection(&cache, func(s Selection) Selection { return s })
+	check := func(want bool) {
+		t.Helper()
+		if read.MainRoutineEditor(box, "main", "", "") != want || read.MainRoutineEditor(box, "main", box, "older") != want ||
+			read.MainRoutineEditor(box, "main", "", "older") || read.MainRoutineEditor(box, "main", box, "") || read.MainRoutineEditor("other", "main", box, "older") {
+			t.Fatalf("expected fresh selection: %v", want)
+		}
+	}
+	check(false)
+	cache.Replace(&profile, time.Now())
+	check(true)
+	cache.Expire()
+	check(false)
+	cache.Replace(&profile, time.Now())
+	cache.Invalidate(new(int64))
+	check(false)
+	next := profile.With(current.PutAway(NewFormer(box, "main", time.Now())))
+	cache.Replace(&next, time.Now())
+	check(false)
 }
