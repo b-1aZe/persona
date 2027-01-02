@@ -151,6 +151,47 @@ func toastOf(err error) string {
 	return plainError(err)
 }
 
+var uiMessages = map[string]map[string]string{
+	"zh-Hans": {
+		"missing_space":      "找不到这个空间，它可能刚被删掉了。请刷新后再看",
+		"cross_space_entity": "找不到这一条，它可能刚被删掉了，或不在当前空间里。请返回列表再看",
+		"missing_entity":     "找不到这一条，它可能刚被删掉了。请返回列表再看",
+	},
+	"en": {
+		"missing_space":      "This space could not be found; it may have been deleted. Refresh and try again.",
+		"cross_space_entity": "This entry could not be found or is not in the current space. Return to the list and try again.",
+		"missing_entity":     "This entry could not be found; it may have been deleted. Return to the list and try again.",
+	},
+	"ja": {
+		"missing_space":      "このスペースが見つかりません。削除された可能性があります。更新してからもう一度お試しください。",
+		"cross_space_entity": "この項目が見つからないか、現在のスペースにありません。一覧に戻ってからもう一度ご確認ください。",
+		"missing_entity":     "この項目が見つかりません。削除された可能性があります。一覧に戻ってからもう一度ご確認ください。",
+	},
+}
+
+func uiLocale(locale string) string {
+	trimmed := strings.TrimSpace(locale)
+	if trimmed == "" {
+		return "zh-Hans"
+	}
+	language, _, _ := strings.Cut(strings.ReplaceAll(strings.ToLower(trimmed), "_", "-"), "-")
+	switch language {
+	case "zh":
+		return "zh-Hans"
+	case "ja":
+		return "ja"
+	default:
+		return "en"
+	}
+}
+
+func uiMessage(locale, key string) string {
+	if msg := uiMessages[uiLocale(locale)][key]; msg != "" {
+		return msg
+	}
+	return uiMessages["en"][key]
+}
+
 // iconTitles name the icons the apps draw, for the icon choice of a type. An icon missing here is offered by its
 // own name.
 var iconTitles = map[string]string{

@@ -433,7 +433,18 @@ func (d *Devices) PairConnector(ctx context.Context, p devicewire.PairConnector)
 	if len(addrs) == 0 {
 		return "", "", errors.New("配对链接里没有地址：填上那台电脑的 主机:端口")
 	}
-	tr, err := connectorTransport(fp, p.Proxy)
+	proxyURL := p.Proxy
+	if p.KeepProxy {
+		if m := d.cfgMachine(p.MachineID); m != nil {
+			proxyURL = m.cfg.Proxy
+		} else if raw, err := d.machineEntry(p.MachineID); err == nil {
+			var mc MachineConfig
+			if json.Unmarshal(raw, &mc) == nil {
+				proxyURL = mc.Proxy
+			}
+		}
+	}
+	tr, err := connectorTransport(fp, proxyURL)
 	if err != nil {
 		return "", "", err
 	}

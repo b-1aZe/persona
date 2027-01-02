@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -26,6 +28,29 @@ func (a Access) CheckSwitch(id string, lang func() i18n.Lang) error {
 
 type LinkPairs interface {
 	RevokeLinkPair(context.Context, string, string) (string, bool, error)
+}
+
+// LinkSwitchAudit recovers link switches when their in-memory record is gone.
+type LinkSwitchAudit interface {
+	LinkSwitchLatest(ctx context.Context, machine string) (*truststore.LinkSwitchRow, error)
+	LinkSwitchHistory(ctx context.Context, machine, operation string) ([]truststore.LinkSwitchRow, error)
+}
+
+// LinkInUseStore reports whether a machine already holds a live Persona Link credential or open pairing code.
+type LinkInUseStore interface {
+	MachineLinkInUse(ctx context.Context, machine string) (bool, error)
+}
+
+// SwitchAudit adapts raw to LinkSwitchAudit via truststore.Resolve.
+func SwitchAudit(raw any) LinkSwitchAudit {
+	a, _ := truststore.Resolve[LinkSwitchAudit](raw)
+	return a
+}
+
+// LinkInUse adapts raw to LinkInUseStore via truststore.Resolve.
+func LinkInUse(raw any) LinkInUseStore {
+	s, _ := truststore.Resolve[LinkInUseStore](raw)
+	return s
 }
 
 // RevokeLinkSwitch revokes a specific pair or recovers an unrecorded hash while the entry is still a Link.
@@ -61,8 +86,8 @@ func (s Service[M, C]) RecordSwitch(ctx context.Context, manager string, mid, op
 	return s.writeAudit(ctx, mid, "link_switch", "manager:"+manager, b)
 }
 
-// EditKept changes keys of a kept machine's entry (the admin page's connector address): got from its keeper,
-// changed, put back. false: no manager keeps mid.
+// EditKept changes keys of a kept machine's entry (the admin page's connector address/proxy): got from its keeper,
+// changed, put back. A nil value deletes the key. false: no manager keeps mid.
 func (s Service[M, C]) EditKept(ctx context.Context, mid string, set map[string]any) (bool, error) {
 	return s.editKeptIf(ctx, mid, nil, set)
 }
@@ -80,7 +105,17 @@ func (s Service[M, C]) editKeptIf(ctx context.Context, mid string, check func(js
 		if err != nil {
 			return nil, err
 		}
-		for k, v := range set {
+		keys := make([]string, 0, len(set))
+		for k := range set {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			v := set[k]
+			if v == nil {
+				obj.Del(k)
+				continue
+			}
 			if err := obj.Set(k, v); err != nil {
 				return nil, err
 			}

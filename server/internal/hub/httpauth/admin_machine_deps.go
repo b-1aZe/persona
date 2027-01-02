@@ -44,7 +44,7 @@ type machineDeps struct {
 	RenameMachine        func(context.Context, string, string, string, string) (string, error)
 	ServeRemove          func(http.ResponseWriter, *http.Request, string, string)
 	TestSSH              func(http.ResponseWriter, *http.Request, string)
-	PairConnector        func(context.Context, string, string, string, string) (string, string, error)
+	PairConnector        func(context.Context, devicewire.PairConnector) (string, string, error)
 	NewPairCode          func(context.Context, string) (PairInfo, error)
 	EditKept             func(context.Context, string, map[string]any) (bool, error)
 	KeeperErr            func(error) (int, string)

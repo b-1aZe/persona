@@ -54,6 +54,25 @@ func DefaultParsers() map[string]ParserFunc {
 	}
 }
 
+const (
+	// nodeStoreVersion tracks schema and parser-invalidation upgrades for state.gob.
+	// Version 2 rebuilds cached Antigravity facts and cursors once after excluding
+	// failed PLANNER_RESPONSE records carrying status DONE, while preserving Codex
+	// and Claude Code cache state.
+	nodeStoreVersion = 2
+
+	// agyParserVersion tags Antigravity cursors so legacy or temporarily absent
+	// Antigravity trace files also re-parse from offset 0 when they reappear.
+	agyParserVersion = 1
+)
+
+func runtimeParserVersion(runtime string) int {
+	if runtime == RuntimeAntigravity {
+		return agyParserVersion
+	}
+	return 0
+}
+
 // Cursor tracks incremental read progress for one local trace file.
 type Cursor struct {
 	Inode          string
@@ -63,6 +82,7 @@ type Cursor struct {
 	SeenUnix       int64
 	Bad            int64
 	DiscardingLine bool
+	ParserVersion  int
 }
 
 // Fact stores one deduplicated step/turn telemetry observation on the local computer.
@@ -76,16 +96,18 @@ type Fact struct {
 
 // NodeStore is the persisted local incremental index for one computer (pure-Go gob, zero CGO).
 type NodeStore struct {
-	Version int
-	Cursors map[string]Cursor
-	Facts   map[string]Fact
+	Version          int
+	AgyParserVersion int
+	Cursors          map[string]Cursor
+	Facts            map[string]Fact
 }
 
 func newNodeStore() *NodeStore {
 	return &NodeStore{
-		Version: 1,
-		Cursors: map[string]Cursor{},
-		Facts:   map[string]Fact{},
+		Version:          nodeStoreVersion,
+		AgyParserVersion: agyParserVersion,
+		Cursors:          map[string]Cursor{},
+		Facts:            map[string]Fact{},
 	}
 }
 
@@ -112,6 +134,9 @@ func loadNodeStoreWithLimit(path string, maxBytes int64) (*NodeStore, error) {
 		// Corrupted local cache: start fresh rather than blocking future scans.
 		return newNodeStore(), nil
 	}
+	if st.AgyParserVersion < 0 {
+		st.AgyParserVersion = 0
+	}
 	if st.Cursors == nil {
 		st.Cursors = map[string]Cursor{}
 	}
@@ -119,7 +144,7 @@ func loadNodeStoreWithLimit(path string, maxBytes int64) (*NodeStore, error) {
 		st.Facts = map[string]Fact{}
 	}
 	for k, cur := range st.Cursors {
-		if cur.Pos < 0 || cur.Bad < 0 || (cur.Pos == 0 && cur.DiscardingLine) {
+		if cur.Pos < 0 || cur.Bad < 0 || cur.ParserVersion < 0 || (cur.Pos == 0 && cur.DiscardingLine) {
 			delete(st.Cursors, k)
 		}
 	}
@@ -167,9 +192,10 @@ func fitNodeStoreToLimit(st *NodeStore, maxBytes int64) ([]byte, error) {
 
 	if len(st.Facts) > 0 {
 		baseRaw, err := encodeNodeStore(&NodeStore{
-			Version: st.Version,
-			Cursors: st.Cursors,
-			Facts:   map[string]Fact{},
+			Version:          st.Version,
+			AgyParserVersion: st.AgyParserVersion,
+			Cursors:          st.Cursors,
+			Facts:            map[string]Fact{},
 		})
 		if err != nil {
 			return nil, err
@@ -202,9 +228,10 @@ func fitNodeStoreToLimit(st *NodeStore, maxBytes int64) ([]byte, error) {
 					cand[id] = st.Facts[id]
 				}
 				candRaw, err := encodeNodeStore(&NodeStore{
-					Version: st.Version,
-					Cursors: st.Cursors,
-					Facts:   cand,
+					Version:          st.Version,
+					AgyParserVersion: st.AgyParserVersion,
+					Cursors:          st.Cursors,
+					Facts:            cand,
 				})
 				if err != nil {
 					return nil, err
@@ -227,9 +254,10 @@ func fitNodeStoreToLimit(st *NodeStore, maxBytes int64) ([]byte, error) {
 
 	// Extreme fallback: cursors alone exceed maxBytes. Verify empty store fits before mutating.
 	emptyRaw, err := encodeNodeStore(&NodeStore{
-		Version: st.Version,
-		Cursors: map[string]Cursor{},
-		Facts:   map[string]Fact{},
+		Version:          st.Version,
+		AgyParserVersion: st.AgyParserVersion,
+		Cursors:          map[string]Cursor{},
+		Facts:            map[string]Fact{},
 	})
 	if err != nil {
 		return nil, err
@@ -269,9 +297,10 @@ func fitNodeStoreToLimit(st *NodeStore, maxBytes int64) ([]byte, error) {
 			cand[k] = st.Cursors[k]
 		}
 		candRaw, err := encodeNodeStore(&NodeStore{
-			Version: st.Version,
-			Cursors: cand,
-			Facts:   map[string]Fact{},
+			Version:          st.Version,
+			AgyParserVersion: st.AgyParserVersion,
+			Cursors:          cand,
+			Facts:            map[string]Fact{},
 		})
 		if err != nil {
 			return nil, err
@@ -502,6 +531,7 @@ func RunLocalScan(home, stateDir string, parsers map[string]ParserFunc, now time
 		profiles = filepath.Join(home, ".persona", "profiles")
 	}
 	files := discoverSources(home, profiles, startSec)
+	upgradeNodeStore(st, files)
 	var consumed int64
 	var scanErrors int64
 	more := false
@@ -551,6 +581,39 @@ func RunLocalScan(home, stateDir string, parsers map[string]ParserFunc, now time
 		Errors:   totalBad,
 		Partial:  snap.Partial,
 	}, nil
+}
+
+func upgradeNodeStore(st *NodeStore, files []discoveredFile) {
+	resetAntigravity := st.Version < 2 || st.AgyParserVersion < agyParserVersion
+	if !resetAntigravity {
+		for _, df := range files {
+			if df.Runtime != RuntimeAntigravity {
+				continue
+			}
+			if cur, ok := st.Cursors[UID(RuntimeAntigravity, df.Path)]; ok && cur.ParserVersion < agyParserVersion {
+				resetAntigravity = true
+				break
+			}
+		}
+	}
+	if resetAntigravity {
+		for id, fact := range st.Facts {
+			if fact.Runtime == RuntimeAntigravity {
+				delete(st.Facts, id)
+			}
+		}
+		for _, df := range files {
+			if df.Runtime == RuntimeAntigravity {
+				delete(st.Cursors, UID(RuntimeAntigravity, df.Path))
+			}
+		}
+	}
+	if st.Version < nodeStoreVersion {
+		st.Version = nodeStoreVersion
+	}
+	if st.AgyParserVersion < agyParserVersion {
+		st.AgyParserVersion = agyParserVersion
+	}
 }
 
 func ensureSafeStateDir(dir string) error {
@@ -613,7 +676,8 @@ func scanOneFileWithLineLimit(st *NodeStore, path, runtime string, parser Parser
 	var discardingLine bool
 	parserState := map[string]any{"file": key}
 
-	if hasPrev && prevCur.Inode == inode && prevCur.Pos >= 0 && prevCur.Pos <= size && prevCur.Bad >= 0 && !(prevCur.Pos == 0 && prevCur.DiscardingLine) {
+	wantParserVer := runtimeParserVersion(runtime)
+	if hasPrev && prevCur.ParserVersion == wantParserVer && prevCur.Inode == inode && prevCur.Pos >= 0 && prevCur.Pos <= size && prevCur.Bad >= 0 && !(prevCur.Pos == 0 && prevCur.DiscardingLine) {
 		fp, fpErr := fileFingerprint(f, prevCur.Pos)
 		if fpErr == nil && fp == prevCur.Fingerprint {
 			pos = prevCur.Pos
@@ -741,6 +805,7 @@ func scanOneFileWithLineLimit(st *NodeStore, path, runtime string, parser Parser
 		SeenUnix:       info.ModTime().Unix(),
 		Bad:            bad,
 		DiscardingLine: discardingLine,
+		ParserVersion:  wantParserVer,
 	}
 
 	consumed := pos - initial

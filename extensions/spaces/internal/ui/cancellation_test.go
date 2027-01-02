@@ -70,7 +70,7 @@ func TestAppCanceledContextBeforeAndDuringStorageLockSkipsMutation(t *testing.T)
 		req := &ext.UIRequest{UIParams: wire.UIParams{
 			UIVersion: 6,
 			State:     ext.EncodeState(state{S: spID, F: "space"}),
-			Action:    "drop",
+			Action:    "drop:" + spID,
 		}}
 		if _, err := app.Page(canceled, req); !errors.Is(err, context.Canceled) {
 			t.Fatalf("Page(canceled) err = %v, want context.Canceled", err)
@@ -119,7 +119,7 @@ func TestAppCanceledContextBeforeAndDuringStorageLockSkipsMutation(t *testing.T)
 			_, err := app.Act(ctx, &ext.UIRequest{UIParams: wire.UIParams{
 				UIVersion: 6,
 				State:     ext.EncodeState(state{S: spID, F: "space"}),
-				Action:    "drop",
+				Action:    "drop:" + spID,
 			}})
 			done <- err
 		}()
@@ -220,7 +220,7 @@ func TestAppCancellationStateMachineModel(t *testing.T) {
 				if _, err := app.Act(cctx, &ext.UIRequest{UIParams: wire.UIParams{
 					UIVersion: 6,
 					State:     ext.EncodeState(state{S: spID, F: "space"}),
-					Action:    "drop",
+					Action:    "drop:" + spID,
 				}}); !errors.Is(err, context.Canceled) {
 					t.Fatalf("seed=%d step=%d pre-canceled drop err=%v", seed, step, err)
 				}

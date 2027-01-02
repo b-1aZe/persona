@@ -558,7 +558,7 @@ func TestDropSpaceInvalidatesTheCard(t *testing.T) {
 	a := newApp(st)
 	a.SetHub(hub)
 	first := firstSpace(t, st)
-	res := act(t, a, state{S: first, F: "space"}, "drop", nil)
+	res := act(t, a, state{S: first, F: "space"}, "drop:"+first, nil)
 	if res.Toast != "已删除「项目与目标」" {
 		t.Fatalf("drop = %q", res.Toast)
 	}

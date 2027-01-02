@@ -63,7 +63,7 @@ func (c *ctx) entityPage() (*wire.View, error) {
 // is a base that the kernel would not have stored.
 func (c *ctx) shown() (*kernel.Entity, *kernel.Type, error) {
 	if c.e == nil {
-		return nil, nil, errors.New("找不到这一条，它可能刚被删掉了。请返回列表再看")
+		return nil, nil, errMissingEntity
 	}
 	t := typeIn(c.sp, c.e.Type)
 	if t == nil {

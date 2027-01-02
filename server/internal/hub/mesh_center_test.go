@@ -24,6 +24,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/mdns"
@@ -728,16 +729,15 @@ func TestCenterServiceConnector(t *testing.T) {
 		return strings.Contains(center.machines(t, tok)["example-workstation"].Error, "没配对")
 	})
 	// A wrong code is refused.
-	bad := strings.Replace(fc.link(), fc.code, "wrong", 1)
-	if _, _, err := center.h.connectors().Pair(context.Background(), bad, "example-workstation", "", ""); err == nil || !strings.Contains(err.Error(), "配对码") {
+	if _, _, err := center.h.connectors().Pair(context.Background(), devicewire.PairConnector{Link: strings.Replace(fc.link(), fc.code, "wrong", 1), MachineID: "example-workstation"}); err == nil || !strings.Contains(err.Error(), "配对码") {
 		t.Fatalf("a wrong code: %v", err)
 	}
 	// A link pinned to another key is refused before anything is sent.
 	otherPin := strings.Replace(fc.link(), url.QueryEscape(fc.fp), "AAAA", 1)
-	if _, _, err := center.h.connectors().Pair(context.Background(), otherPin, "example-workstation", "", ""); err == nil {
+	if _, _, err := center.h.connectors().Pair(context.Background(), devicewire.PairConnector{Link: otherPin, MachineID: "example-workstation"}); err == nil {
 		t.Fatal("paired with a connector of another key")
 	}
-	addr, version, err := center.h.connectors().Pair(context.Background(), fc.link(), "example-workstation", "", "")
+	addr, version, err := center.h.connectors().Pair(context.Background(), devicewire.PairConnector{Link: fc.link(), MachineID: "example-workstation"})
 	if err != nil || addr != fc.address || version != "test-connector" {
 		t.Fatalf("pair: %q %q %v", addr, version, err)
 	}
@@ -774,7 +774,7 @@ func TestCenterServiceConnector(t *testing.T) {
 	fc.mu.Lock()
 	fc.code = "code-again"
 	fc.mu.Unlock()
-	if _, _, err := center.h.connectors().Pair(context.Background(), fc.link(), "example-workstation", "", ""); err != nil {
+	if _, _, err := center.h.connectors().Pair(context.Background(), devicewire.PairConnector{Link: fc.link(), MachineID: "example-workstation"}); err != nil {
 		t.Fatalf("pair again: %v", err)
 	}
 	eventually(t, 15*time.Second, "example-workstation online again", func() bool {
