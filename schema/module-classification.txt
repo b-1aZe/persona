@@ -871,6 +871,7 @@ go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
 go server/internal/extmgr/botmention core
+go server/internal/extmgr/browsergate core
 go server/internal/extmgr/browserprofiles core
 go server/internal/extmgr/channelcall core
 go server/internal/extmgr/cloudanswer core

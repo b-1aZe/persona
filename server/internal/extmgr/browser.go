@@ -1,7 +1,6 @@
 package extmgr
 
-// The assistant driving a browser on the user's computers through ego lite: the built-in plugin ego, off until the
-// user turns it on (docs/plans/plan-ego-browser.md). While off no node is asked about ego, browser_* tools and Browser stay absent.
+// The assistant driving a browser on the user's computers through ego lite: the built-in plugin ego, off until the user turns it on (docs/plans/plan-ego-browser.md). While off no node is asked about ego, browser_* tools and Browser stay absent.
 
 import (
 	"context"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
+	"github.com/nwverse/persona/server/internal/extmgr/browsergate"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,8 +30,7 @@ func jsonString(value string) string {
 
 // browserSupported reports whether the built-in ego plugin may probe m: macOS, Linux, or capable Windows while extension and module are on.
 func (h *Manager) browserSupported(m *Machine) bool {
-	s := h.machineExtension(egoExtensionID)
-	return s.On && devicecontrol.SupportsOS(m.browserOS(), m.hasCapability) &&
+	return h.machineExtension(egoExtensionID).On && browsergate.CapabilitySupported(m.browserOS(), m.hasCapability) &&
 		h.programModuleOn(egoExtensionID) && h.nodeAdvertisesBuiltin(m, egoExtensionID)
 }
 
@@ -45,8 +44,7 @@ func (m *Machine) browserOS() string {
 	return m.info.OS
 }
 
-// browserOf is m's proto.Machine.Browser: nil unless plugin is on and m is a Mac, Linux CDP computer, or capable
-// Windows node; on Linux unconfigured nodes stay hidden and desktop VNC points ScreenPath at /screen/<mid>.
+// browserOf is m's proto.Machine.Browser: nil unless plugin is on and m is a Mac, Linux CDP computer, or capable Windows node; on Linux unconfigured nodes stay hidden and desktop VNC points ScreenPath at /screen/<mid>.
 func (h *Manager) browserOf(m *Machine) *proto.Browser {
 	if !h.browserSupported(m) {
 		return nil
@@ -67,8 +65,7 @@ func (h *Manager) browserOf(m *Machine) *proto.Browser {
 	b.Enabled = enabled
 	if goos == "linux" {
 		if last == nil || last.Backend != CDPBrowserBackend {
-			// Pre-probe or unconfigured enabled Linux machine: keep Installed+SetUp true so no client renders a
-			// macOS "Install ego lite" prompt.
+			// Pre-probe or unconfigured enabled Linux machine: keep Installed+SetUp true so no client renders a macOS "Install ego lite" prompt.
 			b = proto.Browser{
 				Enabled:   enabled,
 				Backend:   CDPBrowserBackend,
@@ -90,8 +87,7 @@ func (h *Manager) browserOf(m *Machine) *proto.Browser {
 	return &b
 }
 
-// refreshBrowser asks m's node what it has of the browser now, while supported and m is online; the machine list goes
-// out again when it changed (an unconfigured Linux node returns zero and stays nil).
+// refreshBrowser asks m's node what it has of the browser now, while supported and m is online; the machine list goes out again when it changed (an unconfigured Linux node returns zero and stays nil).
 func (h *Manager) refreshBrowser(ctx context.Context, m *Machine) *proto.Browser {
 	if !h.browserSupported(m) || !m.isOnline() {
 		return h.browserOf(m)
@@ -112,8 +108,7 @@ func (h *Manager) refreshBrowser(ctx context.Context, m *Machine) *proto.Browser
 	return h.browserOf(m)
 }
 
-// keepBrowser stores what m's node answered unless what is kept is newer (by the node's checked; else when asked),
-// as keepComputer does; true when what is kept changed.
+// keepBrowser stores what m's node answered unless what is kept is newer (by the node's checked; else when asked), as keepComputer does; true when what is kept changed.
 func (h *Manager) keepBrowser(m *Machine, b proto.Browser, asked time.Time) bool {
 	when := b.Checked
 	if when.IsZero() {
@@ -145,8 +140,7 @@ func (h *Manager) browserChanged(ctx context.Context) {
 	h.broadcastMachines()
 }
 
-// getBrowser: GET /api/v1/machines/{mid}/browser, what the Mac has of ego lite now (the machine page asks when it
-// opens, and again while its setup goes on). 404 while the plugin is off or it is not a Mac.
+// getBrowser: GET /api/v1/machines/{mid}/browser, what the Mac has of ego lite now (the machine page asks when it opens, and again while its setup goes on). 404 while the plugin is off or it is not a Mac.
 func (h *Manager) getBrowser(w http.ResponseWriter, r *http.Request, m *Machine) {
 	b := h.refreshBrowser(r.Context(), m)
 	if b == nil {
@@ -195,8 +189,7 @@ func (h *Manager) putBrowser(w http.ResponseWriter, r *http.Request, m *Machine)
 	writeJSON(w, i18n.BrowserStatus(h.requestLang(r), status))
 }
 
-// postBrowserJob: POST /api/v1/machines/{mid}/browser/{install|open|cancel}, the machine page's "Install ego lite", "Open
-// ego lite" and "Cancel"; the node runs it in the background, its state comes back as Browser.job.
+// postBrowserJob: POST /api/v1/machines/{mid}/browser/{install|open|cancel}, the machine page's "Install ego lite", "Open ego lite" and "Cancel"; the node runs it in the background, its state comes back as Browser.job.
 func (h *Manager) postBrowserJob(w http.ResponseWriter, r *http.Request, m *Machine) {
 	action := r.PathValue("action")
 	if action != "install" && action != "open" && action != "cancel" {
@@ -247,9 +240,16 @@ func (h *Manager) browserTools() []proto.Tool {
 	if !s.On || len(s.Machines) == 0 {
 		return nil
 	}
-	// Hide the tool surface when every configured Mac is a trimmed node that omits ego; one capable or legacy Mac keeps
-	// the tools (the per-machine browserOf still narrows the state and calls).
-	if !h.builtinProgramAvailableOnConfigured(egoExtensionID, s.Machines) {
+	// Hide the tool surface when every configured machine is a trimmed node that omits ego or a platform the browser capability gate rejects (an outdated Windows node without BrowserWindowsEgoV1); one capable or legacy machine keeps the tools.
+	if !browsergate.Available(egoExtensionID, s.Machines, func(id string) (proto.NodeInfo, bool, bool) {
+		m := h.machineByID(id)
+		if m == nil {
+			return proto.NodeInfo{}, false, false
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.info, modernBuiltinProgramInfo(m.info), true
+	}, func(goos string) bool { return h.builtinProgramSupportsOS(egoExtensionID, goos) }) {
 		return nil
 	}
 	return []proto.Tool{mcpTool("browser_run"), mcpTool("browser_look"), mcpTool("browser_fetch_download")}
@@ -477,7 +477,7 @@ func browserResult(r *proto.ComputerResult) proto.ToolResult {
 	return out
 }
 
-// browserMachine is the Mac the assistant named, when the plugin is on for it and it is online.
+// browserMachine is the machine the assistant named, when the plugin is on for it and it is online.
 func (h *Manager) browserMachine(name string) (*Machine, error) {
 	m := h.machineByName(strings.TrimSpace(name))
 	ids := strings.Join(h.machineExtension(egoExtensionID).Machines, ", ")
@@ -488,7 +488,7 @@ func (h *Manager) browserMachine(name string) (*Machine, error) {
 		return nil, fmt.Errorf("no machine %q (the browser is on for: %s)", name, ids)
 	}
 	if b := h.browserOf(m); b == nil || !b.Enabled {
-		return nil, fmt.Errorf("the browser on %s is not turned on (on for: %s); the user turns it on on the machine's page in the app", m.cfg.ID, ids)
+		return nil, browsergate.MachineRefusal(m.browserOS(), m.cfg.ID, ids, m.hasCapability)
 	}
 	if !m.isOnline() {
 		return nil, fmt.Errorf("%s is offline", m.cfg.ID)

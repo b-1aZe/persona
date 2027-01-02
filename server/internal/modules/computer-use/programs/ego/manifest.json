@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "ego",
   "name": "Browser (ego lite)",
-  "description": "Let the assistant open web pages, click, fill forms and take screenshots in your browser (ego lite on Mac, or a local loopback Chromium CDP browser on Linux), using the sites you are signed into there. On Mac, install ego lite and finish its first-time setup; on Linux, configure PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL.",
+  "description": "Let the assistant open web pages, click, fill forms and take screenshots in your browser (ego lite on Mac and Windows, or a local loopback Chromium CDP browser on Linux), using the sites you are signed into there. On Mac and Windows, install ego lite and finish its first-time setup; on Linux, configure PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL.",
   "homepage": "https://lite.ego.app",
   "node": {
     "command": "builtin",
@@ -22,7 +22,7 @@
       "machines": {
         "type": "array",
         "title": "Browsers that may be used",
-        "description": "The assistant can use the browser only on computers switched on here (ego lite on Mac, or local loopback Chromium CDP on Linux). The switch takes effect at once and is the same control as allowing browser access on that computer's page.",
+        "description": "The assistant can use the browser only on computers switched on here (ego lite on Mac and Windows, or local loopback Chromium CDP on Linux). The switch takes effect at once. On Mac and Linux, it is the same control as allowing browser access on that computer's page; on Windows, turn it on here.",
         "items": {
           "type": "string",
           "format": "machine",
