@@ -60,7 +60,7 @@ func TestSwitchOffReadPlaneHTTP(t *testing.T) {
 	}}
 
 	mux := http.NewServeMux()
-	c := New(muxHost{readerOnlyHost: readerOnlyHost{st: st}, mux: mux})
+	c := newReaderOnlyComponent(muxHost{readerOnlyHost: readerOnlyHost{st: st}, mux: mux})
 	c.Routes() // exactly the off-composition surface: only GET /api/v1/assistant/captures
 
 	// GET keeps every historical row and its wire shape.

@@ -58,19 +58,20 @@ func (st *historyStore) Captures(_ context.Context, f captureswire.Filter) ([]ca
 
 type historyHost struct {
 	muxHost
-	store  *historyStore
-	refuse bool
+	store *historyStore
 }
 
 func (h historyHost) Store() platform.Store { return h.store }
 
 func (h historyHost) Logf(string, ...any) {}
 
-func (h historyHost) UserOnly(w http.ResponseWriter, _ *http.Request) bool {
-	if h.refuse {
-		http.Error(w, "full access only", http.StatusForbidden)
+func historyUserOnly(refuse bool) func(http.ResponseWriter, *http.Request) bool {
+	return func(w http.ResponseWriter, _ *http.Request) bool {
+		if refuse {
+			http.Error(w, "full access only", http.StatusForbidden)
+		}
+		return !refuse
 	}
-	return !h.refuse
 }
 
 const historyRows = 450
@@ -91,7 +92,7 @@ func historyMux(refuse bool, failAfter int) *http.ServeMux {
 		st.tags[id] = []db.InfoCategory{{Category: "finance"}}
 	}
 	mux := http.NewServeMux()
-	New(historyHost{muxHost: muxHost{mux: mux}, store: st, refuse: refuse}).Routes()
+	newReaderOnlyComponent(historyHost{muxHost: muxHost{mux: mux}, store: st}, WithUserOnly(historyUserOnly(refuse))).Routes()
 	return mux
 }
 
@@ -221,7 +222,7 @@ func TestAnExportTooLargeForTheBusPointsToPaging(t *testing.T) {
 			Status: assistantwire.CaptureNew, CreatedAt: time.UnixMicro(int64(i + 1))})
 	}
 	mux := http.NewServeMux()
-	New(historyHost{muxHost: muxHost{mux: mux}, store: st}).Routes()
+	newReaderOnlyComponent(historyHost{muxHost: muxHost{mux: mux}, store: st}).Routes()
 	rec := getHistory(mux, "/export")
 	if body := rec.Body.String(); rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "capture_export_too_large") ||
 		!strings.Contains(body, "limit and before") || strings.Contains(body, "cap_0") || rec.Header().Get("Content-Disposition") != "" {

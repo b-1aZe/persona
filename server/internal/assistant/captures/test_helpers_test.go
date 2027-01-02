@@ -1,17 +1,30 @@
 package captures
 
-import "github.com/nwverse/persona/server/internal/assistant/infotagcap"
+import (
+	"context"
+	"net/http"
 
-// sortHost is a Host that only normalizes categories, against the manager's five (the root's infoCategories). It
-// embeds the Host interface so the read-only test fakes satisfy the full surface without implementing route
-// handling; the read paths under test never call Handle.
+	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
+)
+
+// sortHost embeds Host so read-only test fakes satisfy the full platform surface without implementing unused
+// methods; the read paths under test only touch Store/Logf/Handle.
 type sortHost struct {
 	Host
 }
 
-func (sortHost) NormalCategories(cats []string) ([]string, bool) {
+func testNormalCategories(cats []string) ([]string, bool) {
 	return infotagcap.Normalize(cats, []string{"health", "finance", "relationships", "emotion", "legal_id"})
 }
+
+func testTrack(_ context.Context, slug string) (Track, bool) {
+	if slug != "qa-plain" {
+		return nil, false
+	}
+	return titledTrack{slugTrack{slug: slug}, "QA plain"}, true
+}
+
+func testAllowUserOnly(http.ResponseWriter, *http.Request) bool { return true }
 
 // slugTrack is a track that has only its slug.
 type slugTrack struct {

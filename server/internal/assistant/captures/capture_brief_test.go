@@ -61,20 +61,13 @@ func (st *briefStore) InfoCategories(_ context.Context, kind string, refs []stri
 	return out, nil
 }
 
-// briefHost is a Host with a store, one registered track (qa-plain, "QA plain") and the manager's categories.
+// briefHost is a Host with a store for briefing read tests.
 type briefHost struct {
 	sortHost
 	st *briefStore
 }
 
 func (h briefHost) Store() platform.Store { return h.st }
-
-func (h briefHost) Track(_ context.Context, slug string) (Track, bool) {
-	if slug != "qa-plain" {
-		return nil, false
-	}
-	return titledTrack{slugTrack{slug: slug}, "QA plain"}, true
-}
 
 // titledTrack is a track that has a slug and a title.
 type titledTrack struct {
@@ -104,7 +97,7 @@ func TestBriefLinesNameTheTrackOrItsSlug(t *testing.T) {
 		"cap_plain": none, "cap_gone": none, "cap_money": {{Category: "finance"}},
 	}}
 	l := i18n.En
-	lines := New(briefHost{st: st}).BriefLines(ctx, l, since)
+	lines := New(briefHost{st: st}, WithTrack(testTrack), WithNormalCategories(testNormalCategories)).BriefLines(ctx, l, since)
 	want := []string{
 		i18n.T(l, "assistant-captures.waiting", i18n.Args{"count": 1}),
 		i18n.T(l, "assistant-captures.filed", i18n.Args{"track": "QA plain", "title": "Reading list"}),

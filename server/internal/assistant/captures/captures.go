@@ -45,8 +45,8 @@ func captureStrings[T ~string](values ...T) []string {
 // Routes registers GET /api/v1/assistant/captures and its export, bound once to c. The POST write route is registered by the
 // optional captures module through captureshost.Layer.Routes.
 func (c *Component) Routes() {
-	c.host.Handle("GET /api/v1/assistant/captures", c.captureList)
-	c.host.Handle("GET /api/v1/assistant/captures/export", c.captureExport)
+	c.hostHandle("GET /api/v1/assistant/captures", c.captureList)
+	c.hostHandle("GET /api/v1/assistant/captures/export", c.captureExport)
 }
 
 func (c *Component) captureList(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +87,10 @@ func (c *Component) wireCaptures(ctx context.Context, rows []captureswire.Captur
 // captureCategories are the categories of captures rows, by id (capturetext.Cats{} for one never tagged or unreadable).
 func (c *Component) captureCategories(ctx context.Context, rows []captureswire.Capture) map[string]capturetext.Cats {
 	out := map[string]capturetext.Cats{}
-	st, ok := c.host.Store().(infotag.CategoryStore)
+	if c == nil || c.normalCategoriesFn == nil {
+		return out
+	}
+	st, ok := c.hostStore().(infotag.CategoryStore)
 	if !ok || len(rows) == 0 {
 		return out
 	}
@@ -99,7 +102,7 @@ func (c *Component) captureCategories(ctx context.Context, rows []captureswire.C
 	defer cancel()
 	tags, err := st.InfoCategories(rctx, infotag.CategoryCapture, ids)
 	if err != nil {
-		c.host.Logf("captures: read categories: %v", err)
+		c.hostLogf("captures: read categories: %v", err)
 		return out
 	}
 	for id, list := range tags {
@@ -111,7 +114,7 @@ func (c *Component) captureCategories(ctx context.Context, rows []captureswire.C
 				cats = append(cats, t.Category)
 			}
 		}
-		cats, _ = c.host.NormalCategories(cats)
+		cats, _ = c.normalCategories(cats)
 		out[id] = capturetext.NewCats(cats, tagged)
 	}
 	return out
