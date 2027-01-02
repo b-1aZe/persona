@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
 )
 
@@ -478,5 +480,110 @@ func TestConnectorTransportRejectsInvalidProxyURLs(t *testing.T) {
 		} else if strings.Contains(err.Error(), "s3cret") {
 			t.Errorf("connectorTransport(%q) leaked secret in error: %v", bad, err)
 		}
+	}
+}
+
+// TestPairConnectorKeepProxyUsesKeeperCredentials verifies that when the hub omits a new proxy and sets KeepProxy
+// (passing only the password-stripped proxy from KnownEntry as a legacy fallback), the owning manager dials through
+// its own configured entry's full authenticated proxy, whereas explicit Proxy="" clears the proxy and dials directly.
+func TestPairConnectorKeepProxyUsesKeeperCredentials(t *testing.T) {
+	const user, pass = "ops", "s3cret-keeper-pass"
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+
+	paired := make(chan string, 2)
+	connectorSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != link.ConnectorPairPath {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Code    string `json:"code"`
+			Machine string `json:"machine"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		paired <- req.Machine
+		_, _ = io.WriteString(w, `{"version":"1.9.0"}`)
+	}))
+	defer connectorSrv.Close()
+	fp := link.Pin(connectorSrv.Certificate())
+	connectorAddr := strings.TrimPrefix(connectorSrv.URL, "https://")
+	pairLink := link.ConnectorLink([]string{connectorAddr}, fp, "PAIR-CODE")
+
+	p := startTestConnectProxy(t, func(c net.Conn, req *http.Request) {
+		if req.Header.Get("Proxy-Authorization") != wantAuth {
+			_, _ = fmt.Fprintf(c, "HTTP/1.1 407 Proxy Authentication Required (%s)\r\nContent-Length: 0\r\n\r\n", req.Header.Get("Proxy-Authorization"))
+			return
+		}
+		tunnelTCP(c, req.Host)
+	})
+	fullProxy := fmt.Sprintf("http://%s:%s@%s", user, pass, p.ln.Addr().String())
+	redactedProxy := fmt.Sprintf("http://%s@%s", user, p.ln.Addr().String())
+
+	d := newTestDevices(t)
+	d.byID["vke-node"] = newMachine(d, MachineConfig{
+		ID:      "vke-node",
+		Kind:    kindService,
+		Address: connectorAddr,
+		Proxy:   fullProxy,
+	})
+
+	// 1. KeepProxy=true with password-stripped fallbackProxy: manager resolves fullProxy from its own entry.
+	addr, ver, err := d.PairConnector(t.Context(), devicewire.PairConnector{
+		Link:      pairLink,
+		MachineID: "vke-node",
+		Address:   connectorAddr,
+		Proxy:     redactedProxy,
+		KeepProxy: true,
+	})
+	if err != nil {
+		t.Fatalf("PairConnector(KeepProxy=true) failed: %v", err)
+	}
+	if addr != connectorAddr || ver != "1.9.0" {
+		t.Fatalf("got (%q, %q), want (%q, 1.9.0)", addr, ver, connectorAddr)
+	}
+	p.mu.Lock()
+	gotAuths := append([]string(nil), p.auths...)
+	p.mu.Unlock()
+	if len(gotAuths) != 1 || gotAuths[0] != wantAuth {
+		t.Fatalf("proxy auths = %v, want single authenticated CONNECT", gotAuths)
+	}
+
+	// 2. KeepProxy=false with Proxy="": explicit clear bypasses the stored proxy and dials directly.
+	addr, ver, err = d.PairConnector(t.Context(), devicewire.PairConnector{
+		Link:      pairLink,
+		MachineID: "vke-node",
+		Address:   connectorAddr,
+		Proxy:     "",
+		KeepProxy: false,
+	})
+	if err != nil {
+		t.Fatalf("PairConnector(explicit clear) failed: %v", err)
+	}
+	if addr != connectorAddr || ver != "1.9.0" {
+		t.Fatalf("clear got (%q, %q), want (%q, 1.9.0)", addr, ver, connectorAddr)
+	}
+	p.mu.Lock()
+	afterClearCount := len(p.auths)
+	p.mu.Unlock()
+	if afterClearCount != 1 {
+		t.Fatalf("explicit clear dialed proxy (%d requests), want direct dial (1 total)", afterClearCount)
+	}
+
+	// 3. KeepProxy=false with redactedProxy (missing password): proxy rejects with 407 and never leaks secret.
+	_, _, err = d.PairConnector(t.Context(), devicewire.PairConnector{
+		Link:      pairLink,
+		MachineID: "vke-node",
+		Address:   connectorAddr,
+		Proxy:     redactedProxy,
+		KeepProxy: false,
+	})
+	if err == nil {
+		t.Fatal("PairConnector with redacted proxy and KeepProxy=false succeeded, want 407 failure")
+	}
+	if strings.Contains(err.Error(), pass) {
+		t.Fatalf("error leaked password: %v", err)
 	}
 }

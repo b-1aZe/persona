@@ -88,10 +88,12 @@ func (s Connectors[M, C]) Keep(ctx context.Context, caller C, c devicewire.Conne
 
 // Pair has the machine's manager (the carrier for one being added) pair a service machine's connector (the
 // admin page); it keeps the credential (devices.connector_paired, its own machine's only).
-func (s Connectors[M, C]) Pair(ctx context.Context, pairLink, id, address, proxyURL string) (string, string, error) {
-	if s.access.RevokedID(id) {
+// When req.KeepProxy is set, the owning manager dials through the proxy stored on its own entry (preserving
+// credentials kept only by the manager), falling back to req.Proxy for older managers.
+func (s Connectors[M, C]) Pair(ctx context.Context, req devicewire.PairConnector) (string, string, error) {
+	if s.access.RevokedID(req.MachineID) {
 		return "", "", errors.New("machine is revoked")
 	}
-	owner := s.reg.MachineOwner(id)
-	return s.io.Pair(ctx, owner, devicewire.PairConnector{Link: pairLink, MachineID: id, Address: address, Proxy: proxyURL})
+	owner := s.reg.MachineOwner(req.MachineID)
+	return s.io.Pair(ctx, owner, req)
 }

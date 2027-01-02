@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -251,8 +252,8 @@ func TestHandleCreateServiceMachineProxyValidation(t *testing.T) {
 		var pairedProxy string
 		md := machineListBackedDeps("devbox", KindService)
 		md.KnownEntry = func(string) *MachineEntry { return nil }
-		md.PairConnector = func(_ context.Context, _, _, _, proxyURL string) (string, string, error) {
-			pairedProxy = proxyURL
+		md.PairConnector = func(_ context.Context, req devicewire.PairConnector) (string, string, error) {
+			pairedProxy = req.Proxy
 			return "192.0.2.30:18663", "1.0.0", nil
 		}
 		md.AddMachine = func(_ context.Context, mc *MachineConfigView, _ string) error {
@@ -276,7 +277,7 @@ func TestHandleCreateServiceMachineProxyValidation(t *testing.T) {
 	t.Run("rejects_missing_port_http_proxy", func(t *testing.T) {
 		md := machineListBackedDeps("devbox", KindService)
 		md.KnownEntry = func(string) *MachineEntry { return nil }
-		md.PairConnector = func(context.Context, string, string, string, string) (string, string, error) {
+		md.PairConnector = func(context.Context, devicewire.PairConnector) (string, string, error) {
 			t.Fatal("PairConnector must not be called for invalid proxy")
 			return "", "", nil
 		}

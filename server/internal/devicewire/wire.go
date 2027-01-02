@@ -578,11 +578,14 @@ type ConnectorCred struct {
 }
 
 // PairConnector is devices.pair_connector's params.
+// KeepProxy tells the owning manager to dial through its own configured entry's proxy (preserving credentials that
+// stay with the manager and are stripped from hub-side KnownEntry snapshots) while ignoring Proxy.
 type PairConnector struct {
 	Link      string `json:"link"`
 	MachineID string `json:"machine_id"`
 	Address   string `json:"address,omitempty"`
 	Proxy     string `json:"proxy,omitempty"`
+	KeepProxy bool   `json:"keep_proxy,omitempty"`
 }
 
 // PairConnectorReply is the paired connector's address and version.
