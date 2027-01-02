@@ -14,6 +14,9 @@ func TestMissedRunsTimeAndAppendOrder(t *testing.T) {
 		runs []ScheduleRun
 		want int
 	}{
+		{"normal expiry", []ScheduleRun{{At: since, Status: RunSkipped, Ended: true}}, 0},
+		{"failed final run", []ScheduleRun{{At: since, Status: RunFailed, Ended: true}}, 1},
+		{"unexpected skip", []ScheduleRun{{At: since, Status: RunSkipped}}, 1},
 		{"at boundary", []ScheduleRun{{At: since, Status: RunFailed}}, 1},
 		{"before boundary", []ScheduleRun{{At: since.Add(-time.Second), Status: RunFailed}}, 0},
 		{"equal time later success", []ScheduleRun{{At: since, Status: RunFailed}, {At: since, Status: RunOK}}, 0},
@@ -40,6 +43,7 @@ func TestMissedRunsRecoveryBoundaries(t *testing.T) {
 		later ScheduleRun
 		want  int
 	}{
+		{"expiry does not recover a failure", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunSkipped, Ended: true}, 1},
 		{"confirmed automatic success", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunOK, Phase: assistantwire.ScheduleSucceeded}, 0},
 		{"confirmed manual success also recovers the history", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunOK, Phase: assistantwire.ScheduleSucceeded, Manual: true}, 0},
 		{"unconfirmed success does not recover", ScheduleRun{At: failure.At.Add(time.Minute), Status: RunOK, Phase: assistantwire.ScheduleUnconfirmed}, 1},
