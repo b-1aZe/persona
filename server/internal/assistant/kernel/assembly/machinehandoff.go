@@ -39,42 +39,20 @@ func NewMachineHandoff(base platform.Base, routes platform.Routes, sessions plat
 		portCheck{"HandoffByOp", p.HandoffByOp != nil},
 		portCheck{"ExecuteHandoff", p.ExecuteHandoff != nil},
 	)
-	return machinehandoff.New(machineHandoffHost{Base: base, Routes: routes, SessionLookup: sessions, machineHandoffPorts: p}, opts...)
+	allOpts := make([]machinehandoff.Option, 0, len(opts)+3)
+	allOpts = append(allOpts,
+		machinehandoff.WithMachineMatcher(p.SameMachine),
+		machinehandoff.WithFeed(p.AppendFeedItem, p.BroadcastFeedItem),
+		machinehandoff.WithTodoHandoff(p.EnsureTodosLoaded, p.HandoffTodo, p.HandoffByOp, p.ExecuteHandoff),
+	)
+	allOpts = append(allOpts, opts...)
+	return machinehandoff.New(machineHandoffHost{Base: base, Routes: routes, SessionLookup: sessions}, allOpts...)
 }
 
 type machineHandoffHost struct {
 	platform.Base
 	platform.Routes
 	platform.SessionLookup
-	machineHandoffPorts
 }
 
 var _ machinehandoff.Host = machineHandoffHost{}
-
-func (h machineHandoffHost) SameMachine(a, b string) bool {
-	return h.machineHandoffPorts.SameMachine(a, b)
-}
-
-func (h machineHandoffHost) AppendFeedItem(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, bool, error) {
-	return h.machineHandoffPorts.AppendFeedItem(ctx, id, once, conversation, kind, ref, body, at)
-}
-
-func (h machineHandoffHost) BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem) {
-	h.machineHandoffPorts.BroadcastFeedItem(ctx, conversation, item)
-}
-
-func (h machineHandoffHost) EnsureTodosLoaded(ctx context.Context) error {
-	return h.machineHandoffPorts.EnsureTodosLoaded(ctx)
-}
-
-func (h machineHandoffHost) HandoffTodo(machine, session string) (id, title string, ok bool) {
-	return h.machineHandoffPorts.HandoffTodo(machine, session)
-}
-
-func (h machineHandoffHost) HandoffByOp(ctx context.Context, todoID, operationID string) (*assistantwire.TodoContextHandoff, error) {
-	return h.machineHandoffPorts.HandoffByOp(ctx, todoID, operationID)
-}
-
-func (h machineHandoffHost) ExecuteHandoff(ctx context.Context, todoID, opID, target string, source assistantwire.SessionRef) (*assistantwire.TodoContextHandoff, string, error) {
-	return h.machineHandoffPorts.ExecuteHandoff(ctx, todoID, opID, target, source)
-}

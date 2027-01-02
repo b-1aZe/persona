@@ -151,8 +151,17 @@ func (h *fakeHost) HandoffTodo(machine, session string) (string, string, bool) {
 	return t.id, t.title, ok
 }
 
+func (h *fakeHost) collaboratorOptions() []Option {
+	return []Option{
+		WithMachineMatcher(h.SameMachine),
+		WithFeed(h.AppendFeedItem, h.BroadcastFeedItem),
+		WithTodoHandoff(h.EnsureTodosLoaded, h.HandoffTodo, h.HandoffByOp, h.ExecuteHandoff),
+	}
+}
+
 func (h *fakeHost) component() *Component {
-	c := New(h, WithWake(h.wake))
+	opts := append(h.collaboratorOptions(), WithWake(h.wake))
+	c := New(h, opts...)
 	c.reserveMainHook = func(context.Context) (string, error) { return h.main, h.mainErr }
 	return c
 }
@@ -778,7 +787,8 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 
 	t.Run("nil mainChat option fails closed without appending or waking", func(t *testing.T) {
 		h, _ := newHost(t)
-		c := New(h, WithWake(h.wake))
+		opts := append(h.collaboratorOptions(), WithWake(h.wake))
+		c := New(h, opts...)
 		item, status, err := c.enqueueMachineHandoff(ctx, request("a1"))
 		if status != http.StatusServiceUnavailable || errKey(err) != "assistant-machine_handoff.main_unavailable" ||
 			!reflect.DeepEqual(item, assistantwire.FeedItem{}) {
@@ -794,7 +804,8 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 
 	t.Run("mainChat getter returning nil fails closed", func(t *testing.T) {
 		h, _ := newHost(t)
-		c := New(h, WithWake(h.wake), WithMainChat(func() *mainchat.Chat { return nil }))
+		opts := append(h.collaboratorOptions(), WithWake(h.wake), WithMainChat(func() *mainchat.Chat { return nil }))
+		c := New(h, opts...)
 		item, status, err := c.enqueueMachineHandoff(ctx, request("a1"))
 		if status != http.StatusServiceUnavailable || errKey(err) != "assistant-machine_handoff.main_unavailable" ||
 			!reflect.DeepEqual(item, assistantwire.FeedItem{}) {
@@ -808,7 +819,7 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 	t.Run("nil wake channel does not panic on enqueue or Loop", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h, st := newHost(t)
-			c := New(h)
+			c := New(h, h.collaboratorOptions()...)
 			c.reserveMainHook = func(context.Context) (string, error) { return "m1", nil }
 			item, status, err := c.enqueueMachineHandoff(ctx, request("a1"))
 			if err != nil || status != 0 || item.ID == "" {

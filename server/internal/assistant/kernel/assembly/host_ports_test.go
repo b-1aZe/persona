@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/machinehandoff"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
@@ -33,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -54,6 +56,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
+	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
@@ -985,6 +988,20 @@ type stubAssemblyBase struct{ platform.Base }
 
 func (stubAssemblyBase) Store() platform.Store { return nil }
 
+type stubMachineHandoffStore struct{ *platformtest.MemStore }
+
+func (*stubMachineHandoffStore) FeedItem(context.Context, string) (*db.FeedRow, error) {
+	return nil, nil
+}
+
+func (*stubMachineHandoffStore) PendingMachineHandoffs(context.Context) ([]db.FeedRow, error) {
+	return nil, nil
+}
+
+func (*stubMachineHandoffStore) UpdateMachineHandoff(context.Context, string, json.RawMessage, json.RawMessage, time.Time) (bool, error) {
+	return true, nil
+}
+
 // Verify all remaining non-frozen assembly constructors enforce required ports fail-fast at construction time,
 // preserve legitimately optional hooks (LogicalHistoryPorts.SetSessionsFromNode and OwnerStylePorts.ToneResolver),
 // and delegate host methods cleanly.
@@ -1215,6 +1232,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	})
 
 	t.Run("NewMachineHandoff", func(t *testing.T) {
+		ctx := t.Context()
 		full := MachineHandoffPorts{
 			SameMachine: func(a, b string) bool { return a == b },
 			AppendFeedItem: func(context.Context, string, bool, string, string, string, any, time.Time) (assistantwire.FeedItem, bool, error) {
@@ -1240,8 +1258,102 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"HandoffByOp", func(p *MachineHandoffPorts) { p.HandoffByOp = nil }},
 			{"ExecuteHandoff", func(p *MachineHandoffPorts) { p.ExecuteHandoff = nil }},
 		}, func(p MachineHandoffPorts) { NewMachineHandoff(nonNilBase, nonNilRoutes, nonNilSessions, p) })
-		if NewMachineHandoff(nonNilBase, nonNilRoutes, nonNilSessions, full) == nil {
+
+		// Verify NewMachineHandoff delegates all collaborator ports via machinehandoff options without host forwarders.
+		fakeBase := platformtest.NewBase(t)
+		st := &stubMachineHandoffStore{MemStore: &platformtest.MemStore{}}
+		fakeBase.SetStore(st)
+		fakeBase.SetDevices(
+			assistantwire.Device{ID: "box", Name: "Source", Online: true, Reachable: true},
+			assistantwire.Device{ID: "server", Name: "Target", Online: true, Reachable: true},
+		)
+
+		var (
+			sameCalls      int
+			ensureCalls    int
+			todoCalls      int
+			broadcastCalls int
+			byOpCalls      int
+			execCalls      int
+		)
+		ports := MachineHandoffPorts{
+			SameMachine: func(a, b string) bool {
+				sameCalls++
+				return a == b
+			},
+			AppendFeedItem: full.AppendFeedItem,
+			BroadcastFeedItem: func(_ context.Context, _ string, _ assistantwire.FeedItem) {
+				broadcastCalls++
+			},
+			EnsureTodosLoaded: func(context.Context) error {
+				ensureCalls++
+				return nil
+			},
+			HandoffTodo: func(machine, session string) (string, string, bool) {
+				todoCalls++
+				return "todo-1", "Task 1", machine == "box" && session == "s1"
+			},
+			HandoffByOp: func(_ context.Context, _, _ string) (*assistantwire.TodoContextHandoff, error) {
+				byOpCalls++
+				return &assistantwire.TodoContextHandoff{DeliveryStatus: assistantwire.TodoHandoffDeliveryAccepted, TargetSession: "s2"}, nil
+			},
+			ExecuteHandoff: func(_ context.Context, _, _, _ string, _ assistantwire.SessionRef) (*assistantwire.TodoContextHandoff, string, error) {
+				execCalls++
+				return &assistantwire.TodoContextHandoff{DeliveryStatus: assistantwire.TodoHandoffDeliveryAccepted, TargetSession: "s2"}, "", nil
+			},
+		}
+		comp := NewMachineHandoff(fakeBase, fakeBase, fakeBase, ports)
+		if comp == nil {
 			t.Fatal("NewMachineHandoff returned nil")
+		}
+		// Enqueue delegates SameMachine, EnsureTodosLoaded, HandoffTodo (stops at reserveMain without WithMainChat).
+		_, _, _ = comp.EnqueueForTest(ctx, assistantwire.MachineHandoffRequest{
+			RequestID:       "0123456789abcdef0123456789abcdef",
+			SourceMachineID: "box",
+			TargetMachineID: "server",
+			SessionIds:      []wireids.SessionID{"s1"},
+		})
+		if sameCalls != 1 || ensureCalls != 1 || todoCalls != 1 {
+			t.Fatalf("NewMachineHandoff enqueue delegation failed: same=%d ensure=%d todo=%d", sameCalls, ensureCalls, todoCalls)
+		}
+		// Advance moving item delegates HandoffByOp and BroadcastFeedItem.
+		movingBody, _ := json.Marshal(assistantwire.MachineHandoffJob{
+			SourceMachineID: "box", TargetMachineID: "server", Total: 1,
+			Items: []assistantwire.MachineHandoffItem{{
+				SessionID: "s1", TodoID: "todo-1",
+				State:        assistantwire.MachineHandoffItemStateMoving,
+				AttemptUntil: time.Now().Add(-time.Minute).UTC(),
+			}},
+		})
+		comp.AdvanceForTest(ctx, st, db.FeedRow{ID: "mh-1", Conversation: "m1", At: time.Now().UTC(), Kind: assistantwire.MachineHandoffFeedKind, Body: movingBody})
+		if byOpCalls != 1 || broadcastCalls != 1 {
+			t.Fatalf("NewMachineHandoff reconcile delegation failed: byOp=%d broadcast=%d", byOpCalls, broadcastCalls)
+		}
+		// Advance queued item delegates ExecuteHandoff and BroadcastFeedItem.
+		queuedBody, _ := json.Marshal(assistantwire.MachineHandoffJob{
+			SourceMachineID: "box", TargetMachineID: "server", Total: 1,
+			Items: []assistantwire.MachineHandoffItem{{
+				SessionID: "s1", TodoID: "todo-1", State: assistantwire.MachineHandoffItemStateQueued,
+			}},
+		})
+		comp.AdvanceForTest(ctx, st, db.FeedRow{ID: "mh-2", Conversation: "m1", At: time.Now().UTC(), Kind: assistantwire.MachineHandoffFeedKind, Body: queuedBody})
+		if execCalls != 1 || broadcastCalls < 3 {
+			t.Fatalf("NewMachineHandoff execute delegation failed: exec=%d broadcast=%d", execCalls, broadcastCalls)
+		}
+		// Caller-supplied option overrides default collaborator cleanly.
+		var overrideSame int
+		compOverride := NewMachineHandoff(fakeBase, fakeBase, fakeBase, ports, machinehandoff.WithMachineMatcher(func(a, b string) bool {
+			overrideSame++
+			return true
+		}))
+		_, status, _ := compOverride.EnqueueForTest(ctx, assistantwire.MachineHandoffRequest{
+			RequestID:       "fedcba9876543210fedcba9876543210",
+			SourceMachineID: "box",
+			TargetMachineID: "server",
+			SessionIds:      []wireids.SessionID{"s1"},
+		})
+		if overrideSame != 1 || status != http.StatusConflict {
+			t.Fatalf("NewMachineHandoff option override failed: calls=%d status=%d", overrideSame, status)
 		}
 	})
 

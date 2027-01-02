@@ -33,7 +33,7 @@ autofresh             4    # embeds platform.Base
 externalsources       5    # embeds platform.Base, platform.Request
 urgentcall            7    # embeds platform.Base, platform.Routes
 sessionreview         6    # embeds platform.Base, platform.ModelSource, platform.Routes
-machinehandoff        7    # embeds platform.Base, platform.Routes, platform.SessionLookup
+machinehandoff        0    # embeds platform.Base, platform.Routes, platform.SessionLookup
 availability          7    # embeds platform.Base, platform.Routes, platform.SessionLookup
 captures              7    # embeds platform.Routes
 fleetlive             6    # embeds platform.Base
