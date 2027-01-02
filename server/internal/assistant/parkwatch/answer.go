@@ -1,6 +1,16 @@
 package parkwatch
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
+
+// A told parked_due waits DueResendAfter for the supervisor's task_review before it is told again, MaxDueResends times
+// at most (#14048).
+const (
+	DueResendAfter = time.Hour
+	MaxDueResends  = 3
+)
 
 // Repark limits: a task parked again with no agent turn in between is refused past the ordinary ceiling; the
 // model-led orchestration gets a larger hard safety ceiling.

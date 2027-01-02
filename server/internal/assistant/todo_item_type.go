@@ -18,7 +18,7 @@ func workspaceHasTaskWork(t todobook.Todo, linkedWork bool) bool {
 
 // Classify the row once with both repository links and brief criteria, even on a header-only read.
 // Callers must invoke this only when todos_v2 is enabled so todos_v2=false omits item_type on the wire.
-func (row *listedTodo) classifyTask(linkedWork bool) bool {
+func classifyTask(row *listedTodo, linkedWork bool) bool {
 	row.ItemType = todobook.EffectiveItemType(row.Todo, linkedWork)
 	return workspaceHasTaskWork(row.Todo, linkedWork)
 }

@@ -1070,15 +1070,23 @@ var movedClusters = []struct {
 		"compileTodoCategorySettings", "todoCategoryBody", "todoCategoryOwner", "writeTodoCategoryError",
 		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
 		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
-	// The first part of the to-dos' read model (#43445): the pushed read's validator, the timeline's feed rules, the
-	// repository gate's inputs and the request echo filter. The row lists the names that left the root and those the
-	// package exports. todo_revision.go, todo_timeline.go and todo_projection.go stay as the root's callers, so only the
-	// echo filter's file has a prefix; the alias todoRevisionPrefs, the constant todoTimelineFeedCap and the gate's
-	// one-line functions stay for the root's other callers.
-	{"assistant", "assistant/todo/readmodel", []string{"task_brief_request_echo"}, []string{
+	// The to-dos' read model (#43445): the pushed read's validator, the timeline's feed rules, the repository gate's
+	// inputs, the request echo filter, and the listed row with its plan, facts, board section and page and field forms.
+	// The row lists the names that left the root and those the package exports. The root's callers stay in their files,
+	// so only the echo filter's and the field forms' files have a prefix; the aliases listedTodo, todoAsk,
+	// todoVisualEvidence, todosList and todoRevisionPrefs, the constant todoTimelineFeedCap and one-line functions stay
+	// for the root's other callers.
+	{"assistant", "assistant/todo/readmodel", []string{"task_brief_request_echo", "todo_list_fields"}, []string{
 		"withoutRequestEcho", "withGoalReview", "todoRevisionMatches", "todoTimelineDecisions", "repoGatePRObservations", "toRepoGatePR",
 		"Reader", "Prefs", "RevisionMatches", "WithoutRequestEcho", "RepoGateInputs", "LinkedRepoGateInputs", "pullRequestsSeen",
-		"Timeline", "TimelineFeed", "TimelineFeedCap", "TimelineKinds", "NamesItsMachines"}},
+		"Timeline", "TimelineFeed", "TimelineFeedCap", "TimelineKinds", "NamesItsMachines",
+		"listedBoardRow", "listReview", "listSupervision", "notesTodosList", "projectedTodosList", "todoListBrief", "todoListCheck",
+		"todoListParked", "todoListParkEvidence", "todoListPreviewRunes", "todoListProgress", "todoListRequest", "todoListReview",
+		"todoListRow", "todoListSupervision", "todoListWorker", "todoNotesRow", "todoPage", "todoPageBudgetBytes", "todoPageOf",
+		"todoFieldsFull", "todoFieldsList", "todoFieldsNotes",
+		"ListedTodo", "TodoAsk", "VisualEvidence", "VisualScreenshot", "Plan", "PlanItem", "NewPlan", "NewPlanItem", "HistoricalRows",
+		"Facts", "Agents", "BoardRow", "BoardRows", "SumChildren", "NameParents", "Page", "PageOf", "Bounded", "ListBrief",
+		"ListSupervision"}},
 	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
 	// read, checked and laid over the hello, with the project review's section. main.go, service.go, bus.go, the other
 	// callers and the root's tests call ownconfig.Read and ReadCommandGatePolicy directly; the root's tests that go

@@ -6,6 +6,7 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -246,9 +247,7 @@ func cond[T any](c bool, a, b T) T {
 }
 
 func projectionAgents(agents []todobook.TodoAgent) []projection.Agent {
-	return projection.MapAgents(agents, func(a todobook.TodoAgent) projection.Agent {
-		return projection.Agent{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: &a.LinkedAt, ReleasedAt: a.ReleasedAt, Title: a.Title, StartError: a.StartError, DismissedAt: a.DismissedAt}
-	})
+	return readmodel.Agents(agents)
 }
 
 func supersededFacts(t todobook.Todo) projection.Facts {

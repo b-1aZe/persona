@@ -250,7 +250,7 @@ func TestTodosV2BoardFilesUnseenDeliveriesUnderDone(t *testing.T) {
 	views := make([]assistantwire.TodoSummary, len(facts))
 	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
 		views[i] = v
-		items[i] = listedTodo{Todo: todobook.Todo{ID: facts[i].ID, CreatedAt: facts[i].CreatedAt}, View: &views[i], stateSection: section}
+		items[i] = listedTodo{Todo: todobook.Todo{ID: facts[i].ID, CreatedAt: facts[i].CreatedAt}, View: &views[i], StateSection: section}
 	})
 	if views[0].Section != assistantwire.TodoListSectionJustFinished || views[1].Section != assistantwire.TodoListSectionDone {
 		t.Fatalf("deliveries = %+v / %+v, want just_finished in the first day, then done", views[0], views[1])

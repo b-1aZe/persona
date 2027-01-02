@@ -125,14 +125,14 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, full, full && page.Cards(),
 			func(row listedTodo) bool { return related == nil || related[row.ID] },
 			func(row listedTodo) (assistantwire.TaskSummary, string, string) {
-				task := *row.taskSummary
+				task := *row.TaskSummary
 				if page.Planning() {
-					p := taskview.Planning(row.Notes, row.planningAfter, row.PrerequisiteBlockers, row.RequireAcceptedAfter)
+					p := taskview.Planning(row.Notes, row.PlanningAfter, row.PrerequisiteBlockers, row.RequireAcceptedAfter)
 					var ch, cid string
 					if row.Thread != nil {
 						ch, cid = row.Thread.Channel, row.Thread.ChatID
 					}
-					taskview.SetPlanningMetadata(p, !row.blockerReadFailed, row.StartError, row.Stage, row.StageKind, row.PRURL, row.DueDate, ch, cid)
+					taskview.SetPlanningMetadata(p, !row.BlockerReadFailed, row.StartError, row.Stage, row.StageKind, row.PRURL, row.DueDate, ch, cid)
 					for _, a := range row.Agents {
 						p.Agents = append(p.Agents, taskview.PlanningAgent(a.MachineID, a.SessionID, a.Title, a.Cwd, a.LinkedAt, a.ReleasedAt, a.DismissedAt, a.StartError))
 					}

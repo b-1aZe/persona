@@ -237,7 +237,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	}
 	list := make([]listedTodo, 0, len(live.Rows()))
 	for _, row := range live.Rows() {
-		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
+		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), HasChildren: row.HasChildren()})
 	}
 	liveIDs := live.IDs()
 	list, err = s.hydrateTodoReadRows(ctx, list, false, true, true, liveIDs, loc)

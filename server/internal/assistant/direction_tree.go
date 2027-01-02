@@ -770,7 +770,7 @@ func (tb *treeBuild) treeDeadlines() {
 		tb.noteTreeDeadline(tb.views[id].NextChangeAt)
 		tb.noteTreeDeadline(tb.attention[id].FreshnessNext())
 		placed := tb.placed[id]
-		if todo.blockerReadFailed || todo.DoneAt == nil && !tb.reached[id] && !tb.s.fleetOn() {
+		if todo.BlockerReadFailed || todo.DoneAt == nil && !tb.reached[id] && !tb.s.fleetOn() {
 			tb.result.partial = true
 		}
 		if todo.DoneAt == nil {

@@ -23,7 +23,7 @@ func (s *Service) pendingBoardDecisions(ctx context.Context, rows []listedTodo) 
 	out := make([]assistantwire.TodoPendingDecision, 0)
 	for i := range rows {
 		row := &rows[i]
-		if row.decisionHidden() || !batchDecisionCandidate(row.Todo, row.Ask) {
+		if row.DecisionHidden() || !batchDecisionCandidate(row.Todo, row.Ask) {
 			continue
 		}
 		round, err := s.askRound(ctx, row.ID, row.Ask.AskedAt.Format(timeKeyLayout))

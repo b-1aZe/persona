@@ -34,7 +34,7 @@ import (
 // events wait, its routes answer 503 to be tried again and the list leaves it out marked partial, so an extension that
 // mirrors the to-dos does not take it for one deleted (#12216); a store that cannot tell answers 503. A to-do is
 // hidden with any of its steps, whose asks and line its row's view carries, and with any to-do on its brief, whose log
-// and lineage its row carries, so every row an extension is shown is a device's but for what forExtension leaves out; the list's counts are
+// and lineage its row carries, so every row an extension is shown is a device's but for what ForExtension leaves out; the list's counts are
 // a device's. Nor can an extension take a run in the space, or one off a to-do it is not shown, onto one of its own
 // (todoTakeRefused), and what told a to-do's history stays: a link keeps a directory in the space
 // (writeTodoAgentLink), and a space's unlink, move or void releases such a link rather than delete it, in the same
@@ -396,25 +396,13 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 		case v == todoUntold:
 			partial = true
 		default:
-			out = append(out, t.forExtension())
+			out = append(out, t.ForExtension())
 		}
 	}
 	if partial && storeErr != nil {
 		return nil, false, storeErr
 	}
 	return out, partial, nil
-}
-
-// forExtension is row t as an extension's token is shown it: without the owner's deferral and direction topology. What it
-// names of other to-dos is left out of the finished answer (serveTold).
-func (t listedTodo) forExtension() listedTodo {
-	t.DecisionLater, t.EffectiveDirectionID, t.EffectiveDirectionName = nil, "", ""
-	if t.Ask != nil {
-		ask := *t.Ask            // copy: Ask is a pointer into the shared read snapshot
-		ask.AskConversation = "" // web-only home hint; extensions keep the ask itself, not the owner's session id
-		t.Ask = &ask
-	}
-	return t
 }
 
 // serveTold serves r with next. An answer to an extension's token, and a chat's feed to a read-only device, names no to-do

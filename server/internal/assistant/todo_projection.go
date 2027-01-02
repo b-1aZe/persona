@@ -146,8 +146,8 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		if bf.HasEntry() || bf.Known() {
 			f.WorkModeNow, mode = bf.WorkMode(), bf.CompletionMode()
 		}
-		work := row.classifyTask(bf.HasCriteria() || len(reposByTodo[row.ID]) > 0)
-		p.tasks[i].listed = assistantwire.ListedTaskRow(row.hasChildren, work, checklist, row.IsConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
+		work := classifyTask(row, bf.HasCriteria() || len(reposByTodo[row.ID]) > 0)
+		p.tasks[i].listed = assistantwire.ListedTaskRow(row.HasChildren, work, checklist, row.IsConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
 		p.tasks[i].own = row.IsConcern() || isAskTodo(row.ID)
 		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(cfg.Delivery.Gate(), mode) == deliveryGateLive
 	}
@@ -234,7 +234,7 @@ func (s *Service) populateTodoStartWaits(ctx context.Context, rows []listedTodo,
 			continue
 		}
 		row.StartWaiting = task.reconnectQueued()
-		row.startWait = &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent,
+		row.StartWait = &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent,
 			Reason: task.Queue.Reason, Since: task.Queue.QueuedAt}
 	}
 	return nil
@@ -270,8 +270,8 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		targets := make(map[wireids.TodoID]projection.BlockerTodo)
 		for i := range list {
 			row := &list[i]
-			row.ActiveBlockers, row.readinessWaits, row.Prerequisites = []assistantwire.TodoActiveBlocker{}, nil, nil
-			row.planningAfter, row.blockerReadFailed = row.After, false
+			row.ActiveBlockers, row.ReadinessWaits, row.Prerequisites = []assistantwire.TodoActiveBlocker{}, nil, nil
+			row.PlanningAfter, row.BlockerReadFailed = row.After, false
 			if row.DoneAt != nil && row.StartError == "" {
 				continue
 			}
@@ -294,8 +294,8 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 			for i := range list {
 				row := &list[i]
 				if row.DoneAt == nil || row.StartError != "" {
-					row.blockerReadFailed = true
-					row.readinessWaits = []assistantwire.TodoWait{wait}
+					row.BlockerReadFailed = true
+					row.ReadinessWaits = []assistantwire.TodoWait{wait}
 				}
 			}
 			s.resolveBlockerTodos(ctx, targets)
@@ -322,7 +322,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		for i := range list {
 			row := &list[i]
 			if row.DoneAt == nil || row.StartError != "" {
-				row.planningAfter = after[row.ID]
+				row.PlanningAfter = after[row.ID]
 				applyTodoReadiness(row, todoReadiness{active: active[row.ID]}, targets, true)
 				if len(prereqIDs) > i {
 					row.Prerequisites = s.projectTodoPrerequisites(ctx, row.Todo, prereqIDs[i], targets, edgeStates[row.ID], row.PrerequisiteBlockers, nil, "")
@@ -330,10 +330,6 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 			}
 		}
 		return targets
-	}
-	type planRead struct {
-		plan *TaskPlan
-		err  error
 	}
 	type candidateRead struct {
 		index     int
@@ -343,18 +339,18 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		readiness todoReadiness
 		err       error
 	}
-	cachedPlans := make(map[string]planRead)
+	cachedPlans := make(map[string]*readmodel.Plan)
 	for i := range list {
-		if list[i].cachedPlanKnown {
-			cachedPlans[list[i].PlanID] = planRead{plan: list[i].cachedPlan}
+		if plan, known := list[i].KeptPlan(); known {
+			cachedPlans[list[i].PlanID] = plan
 		}
 	}
 	var candidates []candidateRead
 	queueKey := queuedplans.ReadKey(bounded, queueIDs)
 	for i := range list {
 		row := &list[i]
-		row.ActiveBlockers, row.readinessWaits, row.Prerequisites = nil, nil, nil
-		row.planningAfter, row.blockerReadFailed = row.After, false
+		row.ActiveBlockers, row.ReadinessWaits, row.Prerequisites = nil, nil, nil
+		row.PlanningAfter, row.BlockerReadFailed = row.After, false
 		if row.DoneAt != nil && row.StartError == "" {
 			continue
 		}
@@ -388,7 +384,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 			missingPlanIDs = append(missingPlanIDs, candidate.planID)
 		}
 	}
-	batchPlans, planErr := s.planReads().byID(ctx, missingPlanIDs)
+	batchPlans, planErr := s.todoReadPlans(ctx, missingPlanIDs)
 	if planErr != nil {
 		for i := range candidates {
 			if candidates[i].needsPlan {
@@ -397,7 +393,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		}
 	} else {
 		for id, plan := range batchPlans {
-			cachedPlans[id] = planRead{plan: plan}
+			cachedPlans[id] = plan
 		}
 	}
 	for i := range candidates {
@@ -405,19 +401,8 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		if !candidate.needsPlan || candidate.err != nil {
 			continue
 		}
-		r := cachedPlans[candidate.planID]
-		switch {
-		case r.err != nil && !errors.Is(r.err, errPlanNotFound):
-			candidate.err = r.err
-		case r.plan != nil && r.plan.State == planStarted:
-			row := &list[candidate.index]
-			for index := range r.plan.Tasks {
-				task := &r.plan.Tasks[index]
-				if task.TodoID == row.ID {
-					candidate.task = task
-					break
-				}
-			}
+		if gate, after, ok := cachedPlans[candidate.planID].For(list[candidate.index].ID); ok {
+			candidate.task = &PlanTask{RequestGate: gate, After: after}
 		}
 	}
 	targets := make(map[wireids.TodoID]projection.BlockerTodo)
@@ -444,8 +429,8 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		row := &list[candidate.index]
 		if candidate.err != nil {
 			rejectTodoListCache(ctx)
-			row.blockerReadFailed = true
-			row.readinessWaits = []assistantwire.TodoWait{s.checkingTodoPrerequisites(ctx)}
+			row.BlockerReadFailed = true
+			row.ReadinessWaits = []assistantwire.TodoWait{s.checkingTodoPrerequisites(ctx)}
 			continue
 		}
 		applyTodoReadiness(row, candidate.readiness, targets, false)
@@ -469,7 +454,7 @@ func applyTodoReadiness(row *listedTodo, readiness todoReadiness, targets map[wi
 		row.After = after
 	}
 	row.ActiveBlockers = append(row.ActiveBlockers, active...)
-	row.readinessWaits = append(row.readinessWaits, waits...)
+	row.ReadinessWaits = append(row.ReadinessWaits, waits...)
 }
 
 func (s *Service) populateFallbackTodoPrerequisites(ctx context.Context, list []listedTodo, resolved map[wireids.TodoID]projection.BlockerTodo) {
@@ -866,104 +851,7 @@ func (s *Service) todoProjectTitleMap(ctx context.Context, projects map[string]b
 	return out
 }
 
-// projectionFacts is listed row t as the projection reads it: the fields a decoder of the row's JSON would fill (the
-// test TestProjectionFactsMatchTheList holds the two together), the sessions of its active runs, and the owner's zone.
+// projectionFacts is listed row t as the projection reads it.
 func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *time.Location) projection.Facts {
-	linked := todobook.HasParkInteractionLink(t.Supervision)
-	f := projection.Facts{ID: t.ID, Title: t.Title, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
-		Origin: t.Origin, DirectionID: t.DirectionID, EffectiveDirectionID: t.EffectiveDirectionID, EffectiveDirectionName: t.EffectiveDirectionName, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, ReopenedAt: t.ReopenedAt,
-		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.DirectCancel, HasDismissedAgents: t.HasDismissedAgents, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
-		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.RuntimeAt, ObservedDeploymentWait: t.ObservedDeploymentWait(),
-		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, OwnerRequested: t.OwnerRequested, OwnerPriorityOverride: t.OwnerPriorityOverride, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
-		PartOf: t.PartOf, After: slices.Clone(t.After), InboxItem: t.InboxItem, SplitFrom: t.SplitFrom, MergedInto: t.MergedInto, ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn, LifecycleState: t.LifecycleState, Freshness: t.Freshness, ExpiresAt: t.ExpiresAt, AskTodo: isAskTodo(t.ID)}
-	f.RepoGate = repoGateProjection(t.RepoGate)
-	if o := t.Orphaned; o != nil {
-		f.OrphanReason, f.OrphanSince = o.Reason(), o.Since()
-	}
-	if t.StartWaiting {
-		f.StartWait = t.startWait
-	} else if t.startWait != nil {
-		f.StartQueuedAt = t.startWait.Since
-	}
-	f.ActiveBlockers = t.ActiveBlockers
-	f.BlockerWaits = t.readinessWaits
-	f.BlockerReadFailed = t.blockerReadFailed
-	if f.BlockerWaits == nil {
-		for _, b := range t.ActiveBlockers {
-			f.BlockerWaits = append(f.BlockerWaits, projection.BlockerWait(b))
-		}
-	}
-	f.RestoredAt, f.SomedayUntil = t.RestoredAt, t.SomedayUntil // the owner's marks on the hub (todo_marks.go)
-	f.Agents = projectionAgents(t.Agents)
-	f.WithSessions(linked, func(m, id string) (proto.Session, bool) { c, ok := sessions[[2]string{m, id}]; return c, ok })
-	if v := t.Supervision; v != nil {
-		f.Supervision = &projection.Supervision{State: v.State, Supervisor: v.Supervisor, PendingSince: v.PendingSince,
-			FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt}
-		if p := v.Parked; p != nil {
-			parked := &projection.Parked{WatchStopped: p.WatchStopped, Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn}
-			if receipt := v.Parking(); receipt != nil && receipt.Handoff == nil && !receipt.DueAt.IsZero() && receipt.DueResends >= maxParkedDueResends {
-				parked.FollowUpAt = laterTime(receipt.DueAt, receipt.Until).Add(parkedDueResendAfter)
-			}
-
-			if p.Evidence != nil {
-				ev := &projection.ParkEvidence{Kind: p.Evidence.Kind, Target: p.Evidence.Target, URL: p.Evidence.URL, Wake: p.Evidence.Wake, InteractionID: p.Evidence.InteractionID}
-				if watch := p.Evidence.Watch; watch != nil {
-					projected := &assistantwire.TodoWaitWatch{Machine: watch.Machine, Command: watch.Command, IntervalS: watch.Interval, TimeoutS: watch.Timeout, Trigger: assistantwire.TodoWaitWatchTrigger(watch.Trigger), ExitCode: watch.ExitCode, Match: watch.Match, Risk: assistantwire.TodoWaitWatchRisk(watch.Risk), MaxWaitS: watch.MaxWaitS, StallAfterS: watch.StallAfterS}
-					if o := p.WatchObservation; o != nil {
-						parked.WatchObservation = &assistantwire.TodoWaitWatchObservation{CheckedAt: o.CheckedAt.UTC(),
-							Failure: o.Failure, Failures: o.Failures, Hit: o.Hit,
-							Result: &assistantwire.TodoWaitWatchResult{ExitCode: o.Result.ExitCode,
-								OutputHash: o.Result.OutputHash, Summary: o.Result.Summary, Matched: o.Result.Matched}}
-					}
-					ev.Watch = projected
-				}
-				if c := p.Evidence.Contact; c != nil {
-					ev.Contact = &assistantwire.TodoWaitContact{Channel: c.Channel, URL: c.URL, Sender: c.Sender, SentAt: c.SentAt, Request: c.Request}
-				}
-				parked.Evidence = ev
-			}
-			if h := p.Handoff; h != nil {
-				parked.Handoff = &assistantwire.TodoHandoffRef{TodoID: wireids.TodoID(h.TodoID), Title: h.Title, Check: h.Check}
-			}
-			f.Supervision.Parked = parked
-		}
-		if v.Reviews != nil {
-			f.Supervision.Reviews = make([]projection.Review, len(v.Reviews))
-		}
-		for i, r := range v.Reviews {
-			f.Supervision.Reviews[i] = projection.Review{At: r.At, Verdict: r.Verdict, By: r.By, Note: r.Note, Reason: r.Reason,
-				Recommend: r.Recommend}
-		}
-		if v.Progress != nil {
-			f.Supervision.Progress = &projection.Progress{Kind: v.Progress.Kind, At: v.Progress.At}
-		}
-	}
-	f.Check = t.Check
-	if p := t.PRStatus; p != nil {
-		f.PRStatus = &projection.PRStatus{URL: p.URL, Title: p.Title, State: p.State, Draft: p.Draft,
-			Review: p.Review, Checks: p.Checks, Conflicts: p.Conflicts, CheckedAt: p.CheckedAt}
-	}
-	for _, p := range t.OtherPRs {
-		f.OtherPRs = append(f.OtherPRs, projection.PRStatus{URL: p.URL, Title: p.Title, State: p.State, Draft: p.Draft,
-			Review: p.Review, Checks: p.Checks, Conflicts: p.Conflicts, CheckedAt: p.CheckedAt})
-	}
-	if d := t.Delivery; d != nil {
-		f.Delivery = &projection.Delivery{State: d.State, At: d.At, Owner: d.WaitsForOwner(), Gate: d.Gate}
-	}
-	if a := t.Ask; a != nil {
-		f.Ask = &projection.Ask{SourceCheck: a.SourceCheck, Outcome: a.Outcome, Verdict: a.Verdict, Recommend: a.Recommend, AskedAt: a.AskedAt,
-			Risk: a.Risk, Question: a.Question, Link: a.Link, Links: slices.Clone(a.Links), Default: a.Default, ForBriefing: a.ForBriefing, Delivery: a.Delivery, Chosen: a.Chosen}
-		if !a.Deadline.IsZero() {
-			d := a.Deadline
-			f.Ask.Deadline = &d
-		}
-		for _, o := range a.Options {
-			f.Ask.Options = append(f.Ask.Options, assistantwire.OwnerAskOption{Label: o.Label, LeadsTo: o.LeadsTo, ExecutionPermission: o.ExecutionPermission})
-		}
-	}
-	f.DecisionReview = t.DecisionReview
-	if later := t.DecisionLater; later != nil {
-		f.DecisionLaterUntil = later.LaterUntil
-	}
-	return f
+	return readmodel.Facts(t, sessions, loc)
 }

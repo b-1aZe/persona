@@ -67,7 +67,7 @@ func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTask
 	terminal := assistantwire.TodoBoardSectionKey(phase)
 	// Keep the v2 sort order for rows already in the correct terminal bucket.
 	if section, _ := classifyBoardSection(*row); workspace.ClosedSection(terminal) && section != terminal {
-		row.stateSection = string(terminal)
+		row.StateSection = string(terminal)
 	}
 }
 
