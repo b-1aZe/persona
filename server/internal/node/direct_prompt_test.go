@@ -1,6 +1,8 @@
 package node
 
 import (
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,7 +27,13 @@ import (
 // assistant.prepare with the direct profile marks the directory and writes the main conversation's complete
 // supervision policy beside its instructions; a prepare without a reference takes both back.
 func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
-	n := newInstructionNode(t)
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	n, _ := testNode(t)
+	n.dir, n.bin, n.logger = t.TempDir(), "/opt/example/personad", log.New(io.Discard, "", 0)
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	prepare := func(params map[string]any) string {
 		t.Helper()
 		out, err := n.handle(t.Context(), "assistant.prepare", mustJSON(params))

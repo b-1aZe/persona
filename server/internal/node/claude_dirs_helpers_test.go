@@ -99,9 +99,6 @@ func testSetScanChecked(n *Node, scan func() (map[int]claude.ProcEnv, bool)) {
 func testSetScanFresh(n *Node, scan func() (map[int]claude.ProcEnv, bool)) {
 	testHarnessWith(n, func(s *fakeClaudeSource) { s.fresh = scan })
 }
-func testProcEnv(n *Node, fn func(int) (string, error)) {
-	testHarnessWith(n, func(s *fakeClaudeSource) { s.env = fn })
-}
 func testReport(n *Node, fn func([]string))      { testHarness(n).sinks.report = fn }
 func testSetBlocked(n *Node, dirs []string)      { testHarness(n); n.claudeDirs.SetBlockedClaude(dirs) }
 func testSetBlockedAgent(n *Node, dirs []string) { testHarness(n); n.claudeDirs.SetBlockedAgent(dirs) }

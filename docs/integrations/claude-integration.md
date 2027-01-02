@@ -1132,7 +1132,7 @@ Before, its status file's `idle` was listed `idle`, which the hub takes as seen:
 - **Kept:** when the node found a session attended goes to `<state dir>/desktop-seen.json`, so a restart does not make a watched session's last turn Unread. Only sessions whose last turn edge is after `lastFocusedAt` are kept.
 - **Seen on the phone or the web** is the hub's, as for any session. A turn that begins afterwards is judged anew when it ends.
 - **Limits:** foreground-window and input-idle detection is implemented on macOS. Windows reads the desktop index too, but its attendance fallback treats a session among the most recently shown as attended; other sessions still use their focus and turn timestamps. Windows unread and completion-push behavior remains unverified. A session shown in a split pane counts as shown only while it was brought into view last, or within 5 s of the session that was. After the user brings another session into the other pane, a turn ending in this one while the user watches is Unread, and pushes after the hub's delay.
-- Tests: `node/claudedesktop_unread_test.go`.
+- Tests: `node/integration/sessionops/claudedesktop_unread_test.go`.
 
 ### Sending to a desktop session nothing runs (#4300)
 

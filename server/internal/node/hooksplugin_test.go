@@ -24,6 +24,19 @@ func withClaudeVersion(t *testing.T, v string) {
 	t.Cleanup(func() { claudeVersionOf = func(context.Context) string { return "" } })
 }
 
+func hookCommands(t *testing.T, s map[string]any, event string) []string {
+	t.Helper()
+	hooks, _ := s["hooks"].(map[string]any)
+	list, _ := hooks[event].([]any)
+	var out []string
+	for _, m := range list {
+		for _, h := range m.(map[string]any)["hooks"].([]any) {
+			out = append(out, h.(map[string]any)["command"].(string))
+		}
+	}
+	return out
+}
+
 // The node writes settings files in shell form and hooks plugins in native command+args form with matching events,
 // matchers and timeouts. The Agents' MessageDisplay is a plugin of its own (TestLiveRepliesPlugin).
 func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
