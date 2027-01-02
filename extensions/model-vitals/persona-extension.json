@@ -4,7 +4,7 @@
   "name": "Model Vitals",
   "version": "0.3.0",
   "icon": "assets/icon.png",
-  "description": "Compare local model speed (TTFT and estimated step TPS), reasoning behavior (reasoning tokens vs visible thinking proxy), and tool usage across Codex, Claude Code, and Antigravity runtimes on your selected computers. Adds read-only assistant tools and a skill for summaries, model rankings, computer collection health, and previous-period trends. Read-only derived numeric telemetry; no prompts or transcripts leave your computer.",
+  "description": "Compare local model speed (TTFT, estimated step TPOT and TPS), reasoning behavior (reasoning tokens vs visible thinking proxy), and tool usage across Codex, Claude Code, and Antigravity runtimes on your selected computers. Adds read-only assistant tools and a skill for summaries, model rankings, computer collection health, and previous-period trends. Read-only derived numeric telemetry; no prompts or transcripts leave your computer.",
   "publisher": "nwverse",
   "homepage": "https://github.com/nwverse/persona/blob/main/docs/extensions/model-vitals.md",
   "tags": [
@@ -80,8 +80,8 @@
           "files": [
             {
               "path": "app.js",
-              "sha256": "2c371b9a42a05c8a3f7d5edc18935af376f69c84def64403a2672f7cc0939ed0",
-              "bytes": 115467
+              "sha256": "6f1669a506527610089124d287d77b9203fdc680dec429cefb30ea971b182906",
+              "bytes": 123763
             },
             {
               "path": "index.html",
@@ -90,8 +90,8 @@
             },
             {
               "path": "styles.css",
-              "sha256": "810e9b23f12d400a06739fbddfa090b825c6ec548c382a02d066fb484c2cdd83",
-              "bytes": 27608
+              "sha256": "9eef990dc8236efeeb3fa506f8f7126989c6aff292cbc88e4dbb5acedebe1ade",
+              "bytes": 28045
             }
           ]
         }

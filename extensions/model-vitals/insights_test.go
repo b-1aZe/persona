@@ -1049,6 +1049,11 @@ func TestDeclarativeUITrilangTrendUIVersionAndBudget(t *testing.T) {
 		"zh-Hans": "对比昨日：步数 +20.0%",
 		"ja-JP":   "昨日比：ステップ+20.0%",
 	}
+	tpotExpect := map[string]string{
+		"en-US":   "Est. TPOT ~20.0 ms/tok · Est. TPS 50.0 tok/s",
+		"zh-Hans": "估算 TPOT ~20.0 ms/tok · 估算 TPS 50.0 tok/s",
+		"ja-JP":   "推定TPOT~20.0ms/tok · 推定TPS50.0tok/s",
+	}
 	for _, locale := range []string{"en-US", "zh-Hans", "ja-JP"} {
 		for _, version := range []int{0, 1, 2, 3} {
 			req := extUIRequest(locale, version)
@@ -1072,6 +1077,9 @@ func TestDeclarativeUITrilangTrendUIVersionAndBudget(t *testing.T) {
 			}
 			if !strings.Contains(joined, trendExpect[locale]) {
 				t.Fatalf("renderSummary(%s) missing trend %q in:\n%s", locale, trendExpect[locale], joined)
+			}
+			if !strings.Contains(joined, tpotExpect[locale]) {
+				t.Fatalf("renderSummary(%s) missing TPOT/TPS %q in:\n%s", locale, tpotExpect[locale], joined)
 			}
 			if locale == "ja-JP" {
 				if m := jaSpacing.FindString(joined); m != "" {
@@ -1110,7 +1118,7 @@ func TestDeclarativeUITrilangTrendUIVersionAndBudget(t *testing.T) {
 		all := strings.Join([]string{
 			strs.title, strs.cardTitle, strs.noMachines, strs.waitingForSync, strs.todayHeader,
 			strs.noStepsToday, strs.stepsUnit, strs.reasonLabel, strs.visibleLabel, strs.visibleEstLabel, strs.activeMeanLabel,
-			strs.estTPSLabel, strs.ttftLabel, strs.multiToolLabel, strs.perToolStepLabel, strs.callsLabel,
+			strs.estTPOTLabel, strs.estTPSLabel, strs.ttftLabel, strs.multiToolLabel, strs.perToolStepLabel, strs.callsLabel,
 			strs.footnote, strs.trendLine, strs.trendNoBaseline, strs.cardEmpty, strs.cardSummary,
 			strs.cardTopModel, strs.cardMachines,
 		}, "\n")
