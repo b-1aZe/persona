@@ -37,19 +37,6 @@ type undeliveredHost struct {
 }
 
 func (h *undeliveredHost) Store() platform.Store { return h.store }
-func (*undeliveredHost) ClaimSupervisorSettleLocked(undelivered.KeptMessage) func(context.Context) {
-	return func(context.Context) {}
-}
-func (*undeliveredHost) ConversationAvailable(context.Context, string, string) error          { return nil }
-func (*undeliveredHost) DrainQueued(string, string)                                           {}
-func (*undeliveredHost) MarkSupervisorSettleKept(assistantwire.SessionRef, string, time.Time) {}
-func (*undeliveredHost) MessageParams(context.Context, assistantwire.SendParams, bool) (map[string]any, error) {
-	return nil, nil
-}
-func (*undeliveredHost) ReapSupervisorSettles(time.Time) {}
-func (*undeliveredHost) WithOwnerRelayLater(context.Context, string, string, string, map[string]any, bool) (func(bool), error) {
-	return func(bool) {}, nil
-}
 
 // storedHeld is the held messages the store has of the conversation.
 func (c *computer) storedHeld() (held []assistantwire.RewindHeld) {
@@ -103,7 +90,11 @@ func TestTheManagerListsAHeldMessageThatNeverWentIn(t *testing.T) {
 	if err := c.store.PutNodeSession(t.Context(), machine, conversation, saved); err != nil {
 		t.Fatal(err)
 	}
-	book := undelivered.New(&undeliveredHost{FakeBase: platformtest.NewBase(t), store: c.store}, &sync.Mutex{})
+	book := undelivered.New(
+		&undeliveredHost{FakeBase: platformtest.NewBase(t), store: c.store},
+		&sync.Mutex{},
+		undelivered.WithConversationHooks(func(context.Context, string, string) error { return nil }, nil, nil),
+	)
 	c.set(func() {
 		c.manager = func(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 			if method != assistantwire.NodeHeldRefused {

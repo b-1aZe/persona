@@ -32,6 +32,7 @@ type fakeHost struct {
 
 	withOwnerRelayLater func(context.Context, string, string, string, map[string]any, bool) (func(bool), error)
 	messageParams       func(context.Context, assistantwire.SendParams, bool) (map[string]any, error)
+	reapSettles         func(time.Time)
 	hub                 ports.Hub
 	computers           ports.Devices
 
@@ -40,7 +41,7 @@ type fakeHost struct {
 	disabledChecks  int
 }
 
-func (h *fakeHost) ClaimSupervisorSettleLocked(KeptMessage) func(context.Context) {
+func (h *fakeHost) claimSupervisorSettleLocked(KeptMessage) func(context.Context) {
 	held := !h.mu.TryLock()
 	if !held {
 		h.mu.Unlock()
@@ -51,10 +52,10 @@ func (h *fakeHost) ClaimSupervisorSettleLocked(KeptMessage) func(context.Context
 	return func(context.Context) {}
 }
 
-func (h *fakeHost) ConversationAvailable(context.Context, string, string) error { return h.gone }
+func (h *fakeHost) conversationAvailable(context.Context, string, string) error { return h.gone }
 
-// ConversationDisabled models a health-disabled conversation; each call counts one due evaluation in a pass.
-func (h *fakeHost) ConversationDisabled(context.Context, string, string) bool {
+// conversationDisabled models a health-disabled conversation; each call counts one due evaluation in a pass.
+func (h *fakeHost) conversationDisabled(context.Context, string, string) bool {
 	h.disabledMu.Lock()
 	defer h.disabledMu.Unlock()
 	h.disabledChecks++
@@ -73,34 +74,51 @@ func (h *fakeHost) conversationDisabledChecks() int {
 	return h.disabledChecks
 }
 
-func (h *fakeHost) DrainQueued(machine string, id string) {
+func (h *fakeHost) drainQueued(machine string, id string) {
 	h.record.Lock()
 	h.drained = append(h.drained, machine+"/"+id)
 	h.record.Unlock()
 }
 
-func (h *fakeHost) MarkSupervisorSettleKept(assistantwire.SessionRef, string, time.Time) {}
+func (h *fakeHost) markSupervisorSettleKept(assistantwire.SessionRef, string, time.Time) {}
 
-func (h *fakeHost) MessageParams(ctx context.Context, p assistantwire.SendParams, owner bool) (map[string]any, error) {
+func (h *fakeHost) buildMessageParams(ctx context.Context, p assistantwire.SendParams, owner bool) (map[string]any, error) {
 	if h.messageParams != nil {
 		return h.messageParams(ctx, p, owner)
 	}
 	return p.Params, nil
 }
 
-func (h *fakeHost) ReapSupervisorSettles(time.Time) {}
+func (h *fakeHost) reapSupervisorSettles(now time.Time) {
+	if h.reapSettles != nil {
+		h.reapSettles(now)
+	}
+}
 
-func (h *fakeHost) SettleReaction(_ context.Context, r assistantwire.ConversationSent) {
+func (h *fakeHost) settleReaction(_ context.Context, r assistantwire.ConversationSent) {
 	h.record.Lock()
 	h.reactions = append(h.reactions, r)
 	h.record.Unlock()
 }
 
-func (h *fakeHost) WithOwnerRelayLater(ctx context.Context, machine, sid, mid string, p map[string]any, allowNew bool) (func(bool), error) {
+func (h *fakeHost) ownerRelayLater(ctx context.Context, machine, sid, mid string, p map[string]any, allowNew bool) (func(bool), error) {
 	if h.withOwnerRelayLater != nil {
 		return h.withOwnerRelayLater(ctx, machine, sid, mid, p, allowNew)
 	}
 	return func(bool) {}, nil
+}
+
+func (h *fakeHost) options() []Option {
+	return []Option{
+		WithSupervisorSettle(h.claimSupervisorSettleLocked, h.markSupervisorSettleKept, h.reapSupervisorSettles),
+		WithDelivery(h.buildMessageParams, h.ownerRelayLater, h.drainQueued),
+		WithConversationHooks(h.conversationAvailable, h.conversationDisabled, h.settleReaction),
+		WithCollaborators(
+			func() ports.Devices { return h.computers },
+			func() ports.Hub { return h.hub },
+			nil, nil, nil, nil,
+		),
+	}
 }
 
 // newBook is the kept messages on a fake Host and a MemStore, under a lock of the test's, as the root hands its own.
@@ -108,11 +126,7 @@ func newBook(t *testing.T) (*Component, *fakeHost) {
 	base := platformtest.NewBase(t)
 	base.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
 	h := &fakeHost{FakeBase: base, mu: new(sync.Mutex)}
-	return New(h, h.mu, WithCollaborators(
-		func() ports.Devices { return h.computers },
-		func() ports.Hub { return h.hub },
-		nil, nil, nil, nil,
-	)), h
+	return New(h, h.mu, h.options()...), h
 }
 
 func keep(t *testing.T, c *Component, id, text string) proto.UndeliveredMessage {
@@ -309,7 +323,7 @@ func TestWiredVoidHumanSendClearsHumanSendsAndShareTurn(t *testing.T) {
 	humanSends.Note("conv1", "m-void", "hello owner")
 	shareTurns.Set("conv1", "m-void", sharedelegation.NewTurnToken("tok-1", "iss-1", "sub-1"))
 
-	c := New(h, h.mu, WithCollaborators(nil, func() ports.Hub { return activeCredentialHub{} }, nil, &humanSends, &shareTurns, nil))
+	c := New(h, h.mu, append(h.options(), WithCollaborators(nil, func() ports.Hub { return activeCredentialHub{} }, nil, &humanSends, &shareTurns, nil))...)
 	h.withOwnerRelayLater = func(context.Context, string, string, string, map[string]any, bool) (func(bool), error) {
 		c.RecordRevocationOnly("cred-void")
 		return func(bool) {}, nil

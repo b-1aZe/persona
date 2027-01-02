@@ -67,7 +67,7 @@ func TestKeepForChannelCompactionDeliversFIFOAfterSettle(t *testing.T) {
 	}
 
 	// Simulate manager restart: reload from persisted store and verify ChannelOwner + images survive.
-	reloaded := New(h, nil)
+	reloaded := New(h, nil, h.options()...)
 	if !reloaded.HasEntry(context.Background(), "conv1", "feishu-om_1") {
 		t.Fatal("reloaded book lost feishu-om_1")
 	}

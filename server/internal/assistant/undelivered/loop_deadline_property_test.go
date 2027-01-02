@@ -37,7 +37,8 @@ func TestLoopRetryDeadlineProperties(t *testing.T) {
 			}
 			_, base := newBook(t)
 			h := &deadlineHost{fakeHost: base, start: time.Now()}
-			c := New(h, h.mu)
+			base.reapSettles = h.ReapSupervisorSettles
+			c := New(h, h.mu, base.options()...)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 

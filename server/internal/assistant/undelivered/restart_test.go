@@ -91,7 +91,7 @@ func TestKeptRestartConflictReconcilesWithoutResending(t *testing.T) {
 			if q := views["conv1"]; len(q) != 1 || !q[0].inDoubt() || q[0].TriedAt.IsZero() {
 				t.Fatalf("missing reconciliation marker: %+v", q)
 			}
-			restored := New(h, nil)
+			restored := New(h, nil, h.options()...)
 			restored.WakeForMachine(t.Context(), "server")
 			restored.RunKeptPass(t.Context(), time.Now().Add(time.Minute))
 			if sends != 1 || looks < 2 {

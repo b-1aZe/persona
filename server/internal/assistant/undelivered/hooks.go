@@ -27,8 +27,12 @@ func (c *Component) UpdateKeptHeld(sid, mid string, f func(*KeptMessage)) error 
 
 // ChangeKept changes kept message mid of conversation sid under the book's lock and saves it.
 func (c *Component) ChangeKept(sid, mid string, f func(*KeptMessage)) error {
-	c.undelivered.mu.Lock()
-	defer c.undelivered.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	return c.updateKeptLocked(sid, mid, f)
 }
 
@@ -53,8 +57,12 @@ func (c *Component) KeptCompactionWait() time.Duration { return undeliveredCompa
 // RecordRevocationOnly records that device credential id was signed out, without failing the messages kept from it
 // (CredentialRevoked does both).
 func (c *Component) RecordRevocationOnly(id string) {
-	c.undelivered.mu.Lock()
-	defer c.undelivered.mu.Unlock()
+	if c == nil {
+		return
+	}
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	c.undelivered.recordRevocationLocked(id)
 }
 

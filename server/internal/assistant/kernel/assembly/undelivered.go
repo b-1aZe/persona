@@ -43,71 +43,22 @@ func NewUndelivered(base platform.Base, routes platform.Routes, mu *sync.Mutex, 
 		portCheck{"ReapSupervisorSettles", p.ReapSupervisorSettles != nil},
 		portCheck{"WithOwnerRelayLater", p.WithOwnerRelayLater != nil},
 	)
-	return undelivered.New(undeliveredHost{Base: base, Routes: routes, undeliveredPorts: p}, mu, opts...)
+	allOpts := make([]undelivered.Option, 0, len(opts)+3)
+	allOpts = append(allOpts,
+		undelivered.WithSupervisorSettle(p.ClaimSupervisorSettleLocked, p.MarkSupervisorSettleKept, p.ReapSupervisorSettles),
+		undelivered.WithDelivery(p.MessageParams, p.WithOwnerRelayLater, p.DrainQueued),
+		undelivered.WithConversationHooks(p.ConversationAvailable, p.ConversationDisabled, p.SettleReaction),
+	)
+	allOpts = append(allOpts, opts...)
+	return undelivered.New(undeliveredHost{Base: base, Routes: routes}, mu, allOpts...)
 }
 
 type undeliveredHost struct {
 	platform.Base
 	platform.Routes
-	undeliveredPorts
 }
 
 var _ undelivered.Host = undeliveredHost{}
-
-// conversationDisabledHost is undelivered's optional Health-module gate. The explicit assertion keeps this extra
-// method on the assembly adapter even though undelivered.Host itself does not require it.
-type conversationDisabledHost interface {
-	ConversationDisabled(ctx context.Context, machine, session string) bool
-}
-
-var _ conversationDisabledHost = undeliveredHost{}
-
-type reactionSettlerHost interface {
-	SettleReaction(ctx context.Context, r assistantwire.ConversationSent)
-}
-
-var _ reactionSettlerHost = undeliveredHost{}
-
-func (h undeliveredHost) ClaimSupervisorSettleLocked(k undelivered.KeptMessage) func(context.Context) {
-	return h.undeliveredPorts.ClaimSupervisorSettleLocked(k)
-}
-
-func (h undeliveredHost) ConversationAvailable(ctx context.Context, machine string, id string) error {
-	return h.undeliveredPorts.ConversationAvailable(ctx, machine, id)
-}
-
-func (h undeliveredHost) ConversationDisabled(ctx context.Context, machine string, session string) bool {
-	if h.undeliveredPorts.ConversationDisabled == nil {
-		return false
-	}
-	return h.undeliveredPorts.ConversationDisabled(ctx, machine, session)
-}
-
-func (h undeliveredHost) DrainQueued(machine string, id string) {
-	h.undeliveredPorts.DrainQueued(machine, id)
-}
-
-func (h undeliveredHost) MarkSupervisorSettleKept(r assistantwire.SessionRef, clientMsgID string, keepBy time.Time) {
-	h.undeliveredPorts.MarkSupervisorSettleKept(r, clientMsgID, keepBy)
-}
-
-func (h undeliveredHost) MessageParams(ctx context.Context, p assistantwire.SendParams, owner bool) (map[string]any, error) {
-	return h.undeliveredPorts.MessageParams(ctx, p, owner)
-}
-
-func (h undeliveredHost) ReapSupervisorSettles(now time.Time) {
-	h.undeliveredPorts.ReapSupervisorSettles(now)
-}
-
-func (h undeliveredHost) SettleReaction(ctx context.Context, r assistantwire.ConversationSent) {
-	if h.undeliveredPorts.SettleReaction != nil {
-		h.undeliveredPorts.SettleReaction(ctx, r)
-	}
-}
-
-func (h undeliveredHost) WithOwnerRelayLater(ctx context.Context, machine string, sid string, clientMsgID string, p map[string]any, allowNewCarry bool) (func(bool), error) {
-	return h.undeliveredPorts.WithOwnerRelayLater(ctx, machine, sid, clientMsgID, p, allowNewCarry)
-}
 
 // RegisterUndelivered registers the retry, delete and stop-and-send routes and the delivery loop through the kernel.
 func RegisterUndelivered(reg *seam.Registry, component *undelivered.Component) {

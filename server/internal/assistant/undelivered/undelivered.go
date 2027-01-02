@@ -198,6 +198,7 @@ func (k *KeptMessage) failSignedOut() {
 
 type undeliveredBook struct {
 	mu              *sync.Mutex // the Service's, which New is handed (host.go)
+	fallbackMu      sync.Mutex  // used when a zero-value Component has mu == nil
 	loaded          bool
 	st              map[string][]KeptMessage // by conversation, oldest first
 	sending         map[string]bool          // conversations a pass is sending into
@@ -227,14 +228,17 @@ type seenSession struct {
 // LoadLocked reads the kept messages from the store the first time; false while they cannot be read. The book's lock
 // is held.
 func (c *Component) LoadLocked(ctx context.Context) bool {
+	if c == nil {
+		return false
+	}
 	b := &c.undelivered
 	if b.loaded {
 		return true
 	}
 	st := map[string][]KeptMessage{}
-	if store := c.host.Store(); store != nil {
+	if store := c.hostStore(); store != nil {
 		if _, err := store.Setting(ctx, undeliveredKey, &st); err != nil {
-			c.host.Logf("load undelivered messages: %v", err)
+			c.hostLogf("load undelivered messages: %v", err)
 			return false
 		}
 	}
@@ -246,7 +250,7 @@ func (c *Component) LoadLocked(ctx context.Context) bool {
 }
 
 func (c *Component) saveUndeliveredLocked() error {
-	store := c.host.Store()
+	store := c.hostStore()
 	if store == nil {
 		return nil
 	}
@@ -263,24 +267,18 @@ func (c *Component) saveUndeliveredLocked() error {
 // KeepUndelivered is assistant.keep_undelivered: the hub could not deliver the owner's message p (nothing was typed),
 // or SendParams kept it behind older ones. It is kept and sent again later; the same message kept twice (the app
 // retried the same id) is kept once.
-type conversationDisabledHost interface {
-	ConversationDisabled(ctx context.Context, machine, session string) bool
-}
-
-func conversationDisabled(ctx context.Context, host any, machine, session string) bool {
-	gate, ok := host.(conversationDisabledHost)
-	return ok && gate.ConversationDisabled(ctx, machine, session)
-}
-
 func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUndeliveredParams) (proto.UndeliveredMessage, error) {
+	if c == nil {
+		return proto.UndeliveredMessage{}, errComponentUnavailable
+	}
 	id, _ := p.Params["client_msg_id"].(string)
 	if id == "" || p.SessionID == "" || p.MachineID == "" {
 		return proto.UndeliveredMessage{}, &rpc.Error{Code: assistantwire.CodeBadRequest, Message: "client_msg_id, machine_id and session_id are required"}
 	}
-	if conversationDisabled(ctx, c.host.Host, p.MachineID, p.SessionID) {
+	if c.conversationDisabled(ctx, p.MachineID, p.SessionID) {
 		return proto.UndeliveredMessage{}, &rpc.Error{Code: assistantwire.CodeBadRequest, Message: "health module is disabled"}
 	}
-	if err := c.host.ConversationAvailable(ctx, p.MachineID, p.SessionID); err != nil {
+	if err := c.conversationAvailable(ctx, p.MachineID, p.SessionID); err != nil {
 		return proto.UndeliveredMessage{}, err
 	}
 	params, err := undeliveredbg.FilterParams(p.Params, undeliveredMaxBytes, assistantwire.CodeBadRequest)
@@ -296,16 +294,17 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	lang := c.appLang(ctx, p.Lang)
 	now := time.Now().UTC()
 	b := &c.undelivered
+	mu := c.bookLock()
 	// read before the lock: a busy refusal during a switch says so on its bubble
 	switching := p.Code == assistantwire.CodeConversationBusy && c.logicalSwitchUnderWay(ctx, p.MachineID, p.SessionID)
-	b.mu.Lock()
+	mu.Lock()
 	if !c.LoadLocked(ctx) {
-		b.mu.Unlock()
+		mu.Unlock()
 		return proto.UndeliveredMessage{}, errors.New("the undelivered messages could not be read")
 	}
 	for _, k := range b.st[p.SessionID] {
 		if k.ID == id {
-			b.mu.Unlock()
+			mu.Unlock()
 			return k.Shown(), nil
 		}
 	}
@@ -370,15 +369,15 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	}
 	b.st[p.SessionID] = append(b.st[p.SessionID], k)
 	err = c.saveUndeliveredLocked()
-	b.mu.Unlock()
+	mu.Unlock()
 	if err != nil {
 		c.undeliveredDrop(p.SessionID, id) // not kept for sure: the app is told it failed, as before
 		return proto.UndeliveredMessage{}, err
 	}
-	c.host.Logf("undelivered: kept a message for %s (%d waiting)", textfmt.Short(p.SessionID), c.undeliveredCount(p.SessionID))
+	c.hostLogf("undelivered: kept a message for %s (%d waiting)", textfmt.Short(p.SessionID), c.undeliveredCount(p.SessionID))
 	// An exact decision choice waiting on this message waits on the kept one now (decision_supervisor_reply.go).
-	c.host.MarkSupervisorSettleKept(assistantwire.SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}, id, time.Time{})
-	c.host.Publish(context.WithoutCancel(ctx))
+	c.markSupervisorSettleKept(assistantwire.SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}, id, time.Time{})
+	c.hostPublish(context.WithoutCancel(ctx))
 	c.wakeUndelivered()
 	return k.Shown(), nil
 }
@@ -389,13 +388,16 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 // told that the message is kept, so what comes here is never refused for what it is: one too big to keep whole is kept with what
 // fits, and only an error that passes is answered. A conversation that is deleted has nobody left to show it to.
 func (c *Component) KeepRefused(ctx context.Context, machine string, params json.RawMessage) error {
+	if c == nil {
+		return errComponentUnavailable
+	}
 	var q assistantwire.HeldRefused
 	if err := json.Unmarshal(params, &q); err != nil {
 		return err
 	}
 	sid, m := string(q.SessionID), q.Message
-	if err := c.host.ConversationAvailable(ctx, machine, sid); errors.Is(err, db.ErrConversationDeleted) {
-		c.host.Logf("undelivered: %s is deleted, and with it a message it refused after a rewind", textfmt.Short(sid))
+	if err := c.conversationAvailable(ctx, machine, sid); errors.Is(err, db.ErrConversationDeleted) {
+		c.hostLogf("undelivered: %s is deleted, and with it a message it refused after a rewind", textfmt.Short(sid))
 		return nil
 	} else if err != nil {
 		return err
@@ -428,13 +430,14 @@ func (c *Component) KeepRefused(ctx context.Context, machine string, params json
 	owners := !m.Supervision && m.OnceID == "" && from != "" && !cardpolicy.IsHubDispatchedClientMsgID(from) && !strings.HasPrefix(from, proto.SegmentOnceIDPrefix)
 	lang := c.appLang(ctx, "")
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if !c.LoadLocked(ctx) {
-		b.mu.Unlock()
+		mu.Unlock()
 		return errors.New("the undelivered messages could not be read")
 	}
 	if c.KeptLocked(sid, id) != nil {
-		b.mu.Unlock()
+		mu.Unlock()
 		return nil
 	}
 	was := b.st[sid]
@@ -443,12 +446,12 @@ func (c *Component) KeepRefused(ctx context.Context, machine string, params json
 	if err = c.saveUndeliveredLocked(); err != nil {
 		b.st[sid] = was
 	}
-	b.mu.Unlock()
+	mu.Unlock()
 	if err != nil {
 		return err
 	}
-	c.host.Logf("undelivered: kept a message for %s that it refused after a rewind", textfmt.Short(sid))
-	c.host.Publish(context.WithoutCancel(ctx))
+	c.hostLogf("undelivered: kept a message for %s that it refused after a rewind", textfmt.Short(sid))
+	c.hostPublish(context.WithoutCancel(ctx))
 	return nil
 }
 
@@ -474,13 +477,17 @@ func (k KeptMessage) Shown() proto.UndeliveredMessage {
 // CredentialRevoked is the hub's word that device credential id was signed out: the messages kept from it fail,
 // Delete only. It records the sender even if a concurrent request has yet to keep its message.
 func (c *Component) CredentialRevoked(ctx context.Context, id string) {
+	if c == nil {
+		return
+	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	b.recordRevocationLocked(id)
 	changed := c.LoadLocked(ctx) && c.failRevokedKeptLocked()
-	b.mu.Unlock()
+	mu.Unlock()
 	if changed {
-		c.host.Publish(context.WithoutCancel(ctx))
+		c.hostPublish(context.WithoutCancel(ctx))
 	}
 	c.wakeUndelivered()
 }
@@ -511,7 +518,7 @@ func (c *Component) failRevokedKeptLocked() bool {
 		err := c.saveUndeliveredLocked()
 		b.revocationDirty = err != nil
 		if err != nil {
-			c.host.Logf("save kept messages from signed-out devices: %v", err)
+			c.hostLogf("save kept messages from signed-out devices: %v", err)
 		}
 	}
 	return changed
@@ -519,9 +526,13 @@ func (c *Component) failRevokedKeptLocked() bool {
 
 // Views are the kept messages by conversation, for the rows (snapshot); false while they could not be read.
 func (c *Component) Views(ctx context.Context) (map[string][]KeptMessage, bool) {
+	if c == nil {
+		return nil, false
+	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	if !c.LoadLocked(ctx) {
 		return nil, false
 	}
@@ -568,7 +579,7 @@ func (c *Component) RetainedViews(
 	}
 	if computers := c.computers(); computers != nil {
 		if lister, ok := computers.(interface{ HeldMachines() []string }); ok {
-			lang := c.host.Lang(ctx)
+			lang := c.hostLang(ctx)
 			for _, machine := range lister.HeldMachines() {
 				for sid, messages := range computers.HeldMessages(machine, lang) {
 					if len(messages) == 0 {
@@ -592,18 +603,26 @@ func (c *Component) RetainedViews(
 }
 
 func (c *Component) undeliveredCount(id string) int {
+	if c == nil {
+		return 0
+	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	return len(b.st[id])
 }
 
 // HasWaiting reports whether conversation id has any kept owner message waiting to be sent
 // (or currently being sent), so background relays yield to owner messages first.
 func (c *Component) HasWaiting(id string) bool {
+	if c == nil {
+		return false
+	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	if b.sending[id] {
 		return true
 	}
@@ -618,12 +637,12 @@ func (c *Component) HasWaiting(id string) bool {
 // HasKept reports whether message id is currently kept in undelivered for conversation sid (conservatively
 // true if the undelivered book cannot be read, so a kept message's quiet-relay reservation is not discarded).
 func (c *Component) HasKept(ctx context.Context, sid, id string) bool {
-	if sid == "" || id == "" {
+	if c == nil || sid == "" || id == "" {
 		return false
 	}
-	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	if !c.LoadLocked(ctx) {
 		return true
 	}
@@ -632,9 +651,13 @@ func (c *Component) HasKept(ctx context.Context, sid, id string) bool {
 
 // undeliveredAhead: the owner's message id to conversation sid would overtake kept ones (any not given up on).
 func (c *Component) undeliveredAhead(ctx context.Context, sid, id string) bool {
+	if c == nil {
+		return false
+	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	if !c.LoadLocked(ctx) {
 		return false
 	}
@@ -649,6 +672,9 @@ func (c *Component) undeliveredAhead(ctx context.Context, sid, id string) bool {
 // KeepsBehind: SendParams' message for p's conversation must wait behind kept ones (an owner's message with words or
 // pictures and its own id; the node asking what its own message runs on carries neither).
 func (c *Component) KeepsBehind(ctx context.Context, p assistantwire.SendParams) bool {
+	if c == nil {
+		return false
+	}
 	id, _ := p.Params["client_msg_id"].(string)
 	_, text := p.Params["text"]
 	_, images := p.Params["images"]
@@ -674,12 +700,13 @@ func (c *Component) KeepForChannel(ctx context.Context, machine, sid, text, clie
 //   - waiting is true when at least one message is still UndeliveredWaiting;
 //   - allFailed is true (with failedErr) when every id in ids is present in UndeliveredFailed and none are waiting.
 func (c *Component) RunMessageStatus(ctx context.Context, sid string, ids []string) (waiting bool, allFailed bool, failedErr string) {
-	if sid == "" || len(ids) == 0 {
+	if c == nil || sid == "" || len(ids) == 0 {
 		return false, false, ""
 	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	if !c.LoadLocked(ctx) {
 		return false, false, ""
 	}
@@ -710,12 +737,12 @@ func (c *Component) RunMessageStatus(ctx context.Context, sid string, ids []stri
 
 // HasEntry reports whether client_msg_id id is currently present in conversation sid's undelivered queue.
 func (c *Component) HasEntry(ctx context.Context, sid, id string) bool {
-	if sid == "" || id == "" {
+	if c == nil || sid == "" || id == "" {
 		return false
 	}
-	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	if !c.LoadLocked(ctx) {
 		return false
 	}
@@ -725,34 +752,35 @@ func (c *Component) HasEntry(ctx context.Context, sid, id string) bool {
 // DropWaiting removes kept message id from conversation sid when it has not yet been attempted against the node
 // (not sending and not inDoubt), for example when the owner recalls a queued channel message.
 func (c *Component) DropWaiting(ctx context.Context, sid, id string) bool {
-	if sid == "" || id == "" {
+	if c == nil || sid == "" || id == "" {
 		return false
 	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if b.sending[sid] || !c.LoadLocked(ctx) {
-		b.mu.Unlock()
+		mu.Unlock()
 		return false
 	}
 	q := b.st[sid]
 	i := slices.IndexFunc(q, func(k KeptMessage) bool { return k.ID == id })
 	if i < 0 || !q[i].TriedAt.IsZero() {
-		b.mu.Unlock()
+		mu.Unlock()
 		return false
 	}
 	machine := q[i].Machine
 	b.st[sid] = slices.Delete(slices.Clone(q), i, i+1)
 	if err := c.saveUndeliveredLocked(); err != nil {
-		c.host.Logf("save undelivered messages: %v", err)
+		c.hostLogf("save undelivered messages: %v", err)
 	}
-	b.mu.Unlock()
+	mu.Unlock()
 	c.forgetOwnerRelayLater(ctx, sid, id)
 	if machine != "" {
 		c.settleReaction(ctx, machine, sid, id, assistantwire.ConversationFailed)
 	}
-	c.host.Publish(context.WithoutCancel(ctx))
+	c.hostPublish(context.WithoutCancel(ctx))
 	if machine != "" && !c.HasWaiting(sid) {
-		c.host.DrainQueued(machine, sid)
+		c.drainQueued(machine, sid)
 	}
 	return true
 }
@@ -768,9 +796,13 @@ func (c *Component) undeliveredDropMachine(sid, id string) (string, bool) {
 }
 
 func (c *Component) undeliveredDropDetails(sid, id string) (string, bool, bool) {
+	if c == nil {
+		return "", false, false
+	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	if !c.LoadLocked(db.Send(context.Background())) {
 		return "", false, false
 	}
@@ -783,34 +815,35 @@ func (c *Component) undeliveredDropDetails(sid, id string) (string, bool, bool) 
 	inDoubt := !q[i].TriedAt.IsZero()
 	b.st[sid] = slices.Delete(slices.Clone(q), i, i+1)
 	if err := c.saveUndeliveredLocked(); err != nil {
-		c.host.Logf("save undelivered messages: %v", err)
+		c.hostLogf("save undelivered messages: %v", err)
 	}
 	return machine, inDoubt, true
 }
 
-type reactionSettlerHost interface {
-	SettleReaction(ctx context.Context, r assistantwire.ConversationSent)
-}
-
 func (c *Component) settleReaction(ctx context.Context, machine, sid, mid, outcome string) {
-	if settler, ok := c.host.Host.(reactionSettlerHost); ok {
-		settler.SettleReaction(ctx, assistantwire.ConversationSent{
-			MachineID:   machine,
-			SessionID:   sid,
-			ClientMsgID: mid,
-			Outcome:     outcome,
-		})
+	if c == nil || c.host.settleReactionFn == nil {
+		return
 	}
+	c.host.settleReactionFn(ctx, assistantwire.ConversationSent{
+		MachineID:   machine,
+		SessionID:   sid,
+		ClientMsgID: mid,
+		Outcome:     outcome,
+	})
 }
 
 func (c *Component) wakeUndelivered() {
+	if c == nil {
+		return
+	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if b.wake == nil {
 		b.wake = make(chan struct{}, 1)
 	}
 	ch := b.wake
-	b.mu.Unlock()
+	mu.Unlock()
 	select {
 	case ch <- struct{}{}:
 	default:
@@ -821,13 +854,18 @@ func (c *Component) wakeUndelivered() {
 // is reset to the earliest message deadline (a short compaction settle retry, for example), so a due retry wakes
 // without waiting for the next global tick. A single timer is reused and stopped with the loop; nothing accumulates.
 func (c *Component) Loop(ctx context.Context) {
+	if c == nil {
+		<-ctx.Done()
+		return
+	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if b.wake == nil {
 		b.wake = make(chan struct{}, 1)
 	}
 	wake := b.wake
-	b.mu.Unlock()
+	mu.Unlock()
 	timer := time.NewTimer(undeliveredTick)
 	defer timer.Stop()
 	for {
@@ -867,9 +905,13 @@ func (c *Component) Loop(ctx context.Context) {
 // be saved and so was not pushed) is deliberately excluded: the global tick decides when it is looked at again,
 // instead of a zero-interval loop.
 func (c *Component) nextDeadline(passStart time.Time) (time.Time, bool) {
+	if c == nil {
+		return time.Time{}, false
+	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	var earliest time.Time
 	for sid, q := range b.st {
 		if b.sending[sid] {
@@ -893,8 +935,12 @@ func (c *Component) nextDeadline(passStart time.Time) (time.Time, bool) {
 // every few seconds, and a conversation that is idle all along yet refuses every try (its runtime cannot read it any
 // more) would otherwise be tried on each list instead of on the backoff steps (#17094).
 func (c *Component) Seen(d assistantwire.DeviceSessions) {
+	if c == nil {
+		return
+	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if b.sessions == nil {
 		b.sessions = map[string]seenSession{}
 	}
@@ -985,7 +1031,7 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 			}
 		}
 	}
-	b.mu.Unlock()
+	mu.Unlock()
 	if woke {
 		c.wakeUndelivered()
 	}
@@ -995,8 +1041,12 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 // Leave account, busy and compaction waits to their own readiness signals.
 // An uncertain write remains a lookup, never a new send.
 func (c *Component) WakeForMachine(ctx context.Context, machines ...string) {
+	if c == nil {
+		return
+	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	woke := false
 	hasMachine := slices.ContainsFunc(machines, func(m string) bool { return m != "" })
 	if hasMachine && c.LoadLocked(ctx) {
@@ -1018,7 +1068,7 @@ func (c *Component) WakeForMachine(ctx context.Context, machines ...string) {
 			}
 		}
 	}
-	b.mu.Unlock()
+	mu.Unlock()
 	if woke {
 		c.wakeUndelivered()
 	}
@@ -1027,15 +1077,19 @@ func (c *Component) WakeForMachine(ctx context.Context, machines ...string) {
 // WakeFor moves waiting kept messages for (machine, sid) forward to now
 // so they drain immediately after a cross-machine failover rebind.
 func (c *Component) WakeFor(machine, sid string) {
+	if c == nil {
+		return
+	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if !c.LoadLocked(db.Send(context.Background())) {
-		b.mu.Unlock()
+		mu.Unlock()
 		return
 	}
 	q := b.st[sid]
 	if len(q) == 0 {
-		b.mu.Unlock()
+		mu.Unlock()
 		return
 	}
 	now := time.Now().UTC()
@@ -1050,7 +1104,7 @@ func (c *Component) WakeFor(machine, sid string) {
 			woke = true
 		}
 	}
-	b.mu.Unlock()
+	mu.Unlock()
 	if woke {
 		c.wakeUndelivered()
 	}
@@ -1059,10 +1113,14 @@ func (c *Component) WakeFor(machine, sid string) {
 // undeliveredPass tries, for each conversation, its oldest kept message that is due, and the next ones after it while
 // they go in. One pass per conversation at a time.
 func (c *Component) undeliveredPass(ctx context.Context, now time.Time) {
+	if c == nil {
+		return
+	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if !c.LoadLocked(ctx) {
-		b.mu.Unlock()
+		mu.Unlock()
 		return
 	}
 	changed := c.failRevokedKeptLocked()
@@ -1076,7 +1134,7 @@ func (c *Component) undeliveredPass(ctx context.Context, now time.Time) {
 				continue
 			}
 			if !k.NextAt.After(now) {
-				if !conversationDisabled(ctx, c.host.Host, k.Machine, id) {
+				if !c.conversationDisabled(ctx, k.Machine, id) {
 					due = append(due, id)
 				}
 			}
@@ -1086,22 +1144,22 @@ func (c *Component) undeliveredPass(ctx context.Context, now time.Time) {
 	for _, id := range due {
 		b.sending[id] = true
 	}
-	b.mu.Unlock()
+	mu.Unlock()
 	if changed {
-		c.host.Publish(context.WithoutCancel(ctx))
+		c.hostPublish(context.WithoutCancel(ctx))
 	}
-	defer c.host.ReapSupervisorSettles(time.Now()) // choices waiting on kept messages that failed meanwhile
+	defer c.reapSupervisorSettles(time.Now()) // choices waiting on kept messages that failed meanwhile
 	var wg sync.WaitGroup
 	for _, id := range due {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			machine := c.undeliveredSend(ctx, id)
-			b.mu.Lock()
+			mu.Lock()
 			delete(b.sending, id)
-			b.mu.Unlock()
+			mu.Unlock()
 			if machine != "" && !c.HasWaiting(id) {
-				c.host.DrainQueued(machine, id)
+				c.drainQueued(machine, id)
 			}
 		}()
 	}
@@ -1111,16 +1169,20 @@ func (c *Component) undeliveredPass(ctx context.Context, now time.Time) {
 // undeliveredSend sends conversation id's waiting messages in order until one does not go in. One whose latest try
 // is in doubt is only looked for (undeliveredLook).
 func (c *Component) undeliveredSend(ctx context.Context, id string) string {
+	if c == nil {
+		return ""
+	}
 	changed := false
 	machine := ""
 	defer func() {
 		if changed {
-			c.host.Publish(context.WithoutCancel(ctx))
+			c.hostPublish(context.WithoutCancel(ctx))
 		}
 	}()
 	b := &c.undelivered
+	mu := c.bookLock()
 	for ctx.Err() == nil {
-		b.mu.Lock()
+		mu.Lock()
 		var k KeptMessage
 		found := false
 		for _, m := range b.st[id] {
@@ -1130,12 +1192,12 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 			}
 		}
 		if !found { // the pass found it due; after one goes in, the next follows at once
-			b.mu.Unlock()
+			mu.Unlock()
 			return machine
 		}
 		machine = k.Machine
 		if k.inDoubt() {
-			b.mu.Unlock()
+			mu.Unlock()
 			changed = true
 			if !c.undeliveredLook(ctx, id, k) {
 				return machine
@@ -1144,9 +1206,9 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 		}
 		if time.Since(k.At) > GiveUp {
 			err := c.updateKeptLocked(id, k.ID, func(m *KeptMessage) { m.State = proto.UndeliveredFailed })
-			b.mu.Unlock()
+			mu.Unlock()
 			if err != nil {
-				c.host.Logf("undelivered: a kept message to %s is not marked given up: %v", textfmt.Short(id), err)
+				c.hostLogf("undelivered: a kept message to %s is not marked given up: %v", textfmt.Short(id), err)
 				return machine // the next pass marks it
 			}
 			changed = true
@@ -1165,22 +1227,22 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 			if m := c.KeptLocked(id, k.ID); m != nil {
 				m.NextAt = tried.Add(undeliveredWait(m.Attempts))
 			}
-			b.mu.Unlock()
+			mu.Unlock()
 			changed = true
-			c.host.Logf("undelivered: not sending a kept message to %s, its try could not be marked: %v", textfmt.Short(id), err)
+			c.hostLogf("undelivered: not sending a kept message to %s, its try could not be marked: %v", textfmt.Short(id), err)
 			return machine
 		}
-		b.mu.Unlock()
+		mu.Unlock()
 		doubt, resolvedLauncher, err := c.deliverKept(ctx, k)
-		b.mu.Lock()
+		mu.Lock()
 		m := c.KeptLocked(id, k.ID)
 		var saveErr error
 		settle := func(context.Context) {}
 		switch {
 		case err == nil:
 			c.dropKeptLocked(id, k.ID)
-			settle = c.host.ClaimSupervisorSettleLocked(k)
-			c.host.Logf("undelivered: sent a kept message to %s after %d tries", textfmt.Short(id), k.Attempts)
+			settle = c.claimSupervisorSettleLocked(k)
+			c.hostLogf("undelivered: sent a kept message to %s after %d tries", textfmt.Short(id), k.Attempts)
 		case errors.Is(err, errKeptSignedOut):
 			b.recordRevocationLocked(k.CredentialID)
 			c.failRevokedKeptLocked()
@@ -1192,7 +1254,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				m.LookUntil, m.Looks = k.LookUntil, k.Looks
 				m.NextAt = time.Now().UTC().Add(undeliveredWait(1))
 			})
-			c.host.Logf("check kept message's device credential: %v", err)
+			c.hostLogf("check kept message's device credential: %v", err)
 		case doubt:
 			// It may have gone in: from now on only looked for, never sent again by itself (undeliveredLook).
 			now := time.Now().UTC()
@@ -1201,7 +1263,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				m.LookUntil, m.Looks, m.NextAt = now.Add(undeliveredLookFor), 0, now.Add(undeliveredWait(1))
 				m.Error = undeliveredbg.Reason(i18n.Lang(m.Lang), undeliveredbg.ErrCode(err))
 			})
-			c.host.Logf("undelivered: a kept message to %s may have gone in (try %d): %v; looking for it", textfmt.Short(id), k.Attempts+1, err)
+			c.hostLogf("undelivered: a kept message to %s may have gone in (try %d): %v; looking for it", textfmt.Short(id), k.Attempts+1, err)
 		case undeliveredbg.Gone(err, codeSessionNotFound, assistantwire.CodeBadRequest):
 			saveErr = c.updateKeptLocked(id, k.ID, func(m *KeptMessage) {
 				m.State, m.TriedAt, m.Error = proto.UndeliveredFailed, time.Time{}, undeliveredbg.GoneMessage(i18n.Lang(m.Lang), err)
@@ -1215,7 +1277,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = "", nil, 0
 				m.Error = undeliveredbg.AuthRequiredErrReason(i18n.Lang(m.Lang), err, launcher)
 			})
-			c.host.Logf("undelivered: %s requires launcher sign-in; kept as failed for owner retry", textfmt.Short(id))
+			c.hostLogf("undelivered: %s requires launcher sign-in; kept as failed for owner retry", textfmt.Short(id))
 		default: // refused before anything was typed: tried again with backoff
 			code := undeliveredbg.ErrCode(err)
 			reason := undeliveredbg.ErrReason(err)
@@ -1254,13 +1316,13 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				// first); an owner's Retry after a try in doubt still has that try to look for, and stays a Retry.
 				m.TriedAt, m.OwnerRetry = k.TriedAt, k.OwnerRetry
 			})
-			c.host.Logf("undelivered: %s still does not take a kept message (try %d): %v", textfmt.Short(id), k.Attempts+1, err)
+			c.hostLogf("undelivered: %s still does not take a kept message (try %d): %v", textfmt.Short(id), k.Attempts+1, err)
 		}
-		b.mu.Unlock()
+		mu.Unlock()
 		settle(ctx)
 		if saveErr != nil {
 			// The saved mark of the try stays, in memory too: the next pass only looks for it.
-			c.host.Logf("undelivered: the outcome of a try to %s is not saved: %v", textfmt.Short(id), saveErr)
+			c.hostLogf("undelivered: the outcome of a try to %s is not saved: %v", textfmt.Short(id), saveErr)
 		}
 		changed = true
 		if err != nil && !errors.Is(err, errKeptSignedOut) {
@@ -1303,9 +1365,12 @@ var (
 // words to know it by (pictures only), or it is not there, and the owner looks at the conversation and picks Retry or
 // Delete. True when the conversation's next message may go.
 func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessage) bool {
+	if c == nil {
+		return false
+	}
 	targetMachine, targetSession, targetErr := c.deliveryTargetChecked(ctx, k)
 	if targetErr != nil {
-		c.host.Logf("undelivered: cannot resolve the logical transcript route for %s: %v", textfmt.Short(id), targetErr)
+		c.hostLogf("undelivered: cannot resolve the logical transcript route for %s: %v", textfmt.Short(id), targetErr)
 		return false
 	}
 	lookKey := k
@@ -1321,16 +1386,17 @@ func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessag
 		revoked, _ = c.keptCredentialRevoked(ctx, k.CredentialID)
 	}
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if landed {
 		c.dropKeptLocked(id, k.ID)
-		settle := c.host.ClaimSupervisorSettleLocked(k)
-		b.mu.Unlock()
-		c.host.Logf("undelivered: a kept message to %s whose try was in doubt is in the conversation, taken as delivered", textfmt.Short(id))
+		settle := c.claimSupervisorSettleLocked(k)
+		mu.Unlock()
+		c.hostLogf("undelivered: a kept message to %s whose try was in doubt is in the conversation, taken as delivered", textfmt.Short(id))
 		settle(ctx)
 		return true
 	}
-	defer b.mu.Unlock()
+	defer mu.Unlock()
 	if revoked {
 		b.recordRevocationLocked(k.CredentialID)
 		c.failRevokedKeptLocked()
@@ -1361,10 +1427,10 @@ func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessag
 	})
 	switch {
 	case err != nil:
-		c.host.Logf("undelivered: the look for a kept message to %s is not saved: %v", textfmt.Short(id), err)
+		c.hostLogf("undelivered: the look for a kept message to %s is not saved: %v", textfmt.Short(id), err)
 		return false
 	case failed:
-		c.host.Logf("undelivered: a kept message to %s whose try was in doubt is not in the conversation; the owner decides", textfmt.Short(id))
+		c.hostLogf("undelivered: a kept message to %s whose try was in doubt is not in the conversation; the owner decides", textfmt.Short(id))
 	}
 	return failed || retried
 }
@@ -1373,11 +1439,15 @@ func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessag
 // records use sid itself. After a segment move a historical record can still be stored under the retired segment's
 // native session; resolve it through the durable logical root, and never guess when two roots or two books match.
 func (c *Component) actionConversationKey(ctx context.Context, sid, mid string) string {
+	if c == nil {
+		return ""
+	}
 	type candidate struct{ key, machine, session string }
 	b := &c.undelivered
-	b.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	if !c.LoadLocked(ctx) {
-		b.mu.Unlock()
+		mu.Unlock()
 		return ""
 	}
 	var candidates []candidate
@@ -1389,7 +1459,7 @@ func (c *Component) actionConversationKey(ctx context.Context, sid, mid string) 
 			}
 		}
 	}
-	b.mu.Unlock()
+	mu.Unlock()
 	if len(candidates) == 0 {
 		return ""
 	}
@@ -1435,14 +1505,21 @@ func (c *Component) actionConversationKey(ctx context.Context, sid, mid string) 
 }
 
 func (c *Component) sendingFor(sid string) bool {
+	if c == nil {
+		return false
+	}
 	b := &c.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := c.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	return b.sending[sid]
 }
 
 // KeptLocked is kept message mid of conversation sid, to change in memory only (nil: there is none); b.mu is held.
 func (c *Component) KeptLocked(sid, mid string) *KeptMessage {
+	if c == nil {
+		return nil
+	}
 	q := c.undelivered.st[sid]
 	for i := range q {
 		if q[i].ID == mid {
@@ -1455,6 +1532,9 @@ func (c *Component) KeptLocked(sid, mid string) *KeptMessage {
 // updateKeptLocked changes kept message mid of conversation sid and saves; b.mu is held. A change that could not be
 // saved is undone, in memory too, and the error returned: the manager goes on from what a restart would find.
 func (c *Component) updateKeptLocked(sid, mid string, f func(*KeptMessage)) error {
+	if c == nil {
+		return nil
+	}
 	m := c.KeptLocked(sid, mid)
 	if m == nil {
 		return nil
@@ -1471,11 +1551,14 @@ func (c *Component) updateKeptLocked(sid, mid string, f func(*KeptMessage)) erro
 // dropKeptLocked takes kept message mid of conversation sid off the list once it went in. A failed save is only
 // logged: the saved copy still carries the try's mark, so a manager that starts again only looks for it.
 func (c *Component) dropKeptLocked(sid, mid string) {
+	if c == nil {
+		return
+	}
 	q := c.undelivered.st[sid]
 	if i := slices.IndexFunc(q, func(k KeptMessage) bool { return k.ID == mid }); i >= 0 {
 		c.undelivered.st[sid] = slices.Delete(slices.Clone(q), i, i+1)
 		if err := c.saveUndeliveredLocked(); err != nil {
-			c.host.Logf("save undelivered messages: %v", err)
+			c.hostLogf("save undelivered messages: %v", err)
 		}
 	}
 }
@@ -1523,6 +1606,9 @@ func (c *Component) deliveryTargetChecked(ctx context.Context, k KeptMessage) (m
 }
 
 func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool, resolvedLauncher string, err error) {
+	if c == nil {
+		return false, "", errComponentUnavailable
+	}
 	machine, session, targetErr := c.deliveryTargetChecked(ctx, k)
 	if targetErr != nil {
 		return false, "", targetErr
@@ -1561,7 +1647,7 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	if !k.TriedAt.IsZero() {
 		paramCtx = agentdelivery.WithNoNewReactionCarry(paramCtx)
 	}
-	params, err := c.host.MessageParams(paramCtx, assistantwire.SendParams{MachineID: machine, SessionID: session,
+	params, err := c.messageParams(paramCtx, assistantwire.SendParams{MachineID: machine, SessionID: session,
 		Params: keptParams, Lang: k.Lang, Human: k.Human, ChannelOwner: k.ChannelOwner, OriginDeviceID: k.OriginDeviceID}, true)
 	if err != nil {
 		return false, "", err // nothing was sent
@@ -1575,7 +1661,7 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	if len(k.StoppedTasks) > 0 {
 		params["stopped_background_tasks"] = slices.Clone(k.StoppedTasks)
 	}
-	laterDone, err := c.host.WithOwnerRelayLater(sctx, machine, session, k.ID, params, k.TriedAt.IsZero())
+	laterDone, err := c.withOwnerRelayLater(sctx, machine, session, k.ID, params, k.TriedAt.IsZero())
 	if err != nil {
 		if k.TriedAt.IsZero() {
 			c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationFailed)
@@ -1588,9 +1674,10 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 			laterDone(false)
 		}
 	}()
-	c.undelivered.mu.Lock()
+	mu := c.bookLock()
+	mu.Lock()
 	revoked = c.undelivered.revoked[k.CredentialID]
-	c.undelivered.mu.Unlock()
+	mu.Unlock()
 	if revoked {
 		c.voidHumanSend(session, k.ID)
 		if k.TriedAt.IsZero() {
@@ -1599,7 +1686,7 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 		return false, resolvedLauncher, errKeptSignedOut
 	}
 	tried := time.Now()
-	err = c.host.Call(sctx, machine, assistantwire.DeviceSessionSend, params, nil)
+	err = c.hostCall(sctx, machine, assistantwire.DeviceSessionSend, params, nil)
 	if err == nil {
 		laterSettled = true
 		laterDone(true)
@@ -1630,16 +1717,20 @@ func (c *Component) keptCredentialRevoked(ctx context.Context, id string) (bool,
 	if id == "" {
 		return false, nil
 	}
+	if c == nil {
+		return false, errComponentUnavailable
+	}
 	hub := c.hub()
+	mu := c.bookLock()
 	if hub == nil {
-		c.undelivered.mu.Lock()
+		mu.Lock()
 		revoked := c.undelivered.revoked[id]
-		c.undelivered.mu.Unlock()
+		mu.Unlock()
 		return revoked, errors.New("hub unavailable for credential revocation check")
 	}
 	revoked, err := hub.CredentialRevoked(ctx, id)
-	c.undelivered.mu.Lock()
-	defer c.undelivered.mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
 	return c.undelivered.revoked[id] || (err == nil && revoked), err
 }
 
@@ -1662,18 +1753,26 @@ func (c *Component) undeliveredLandedSince(k KeptMessage, tried time.Time) bool 
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
-	if err := c.host.Call(ctx, k.Machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": k.Session, "turns": 3, "lazy_images": true}, &res); err != nil {
+	if err := c.hostCall(ctx, k.Machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": k.Session, "turns": 3, "lazy_images": true}, &res); err != nil {
 		return false
 	}
 	return undeliveredbg.MessageLanded(res.Items, k.ID, k.text(), tried, relayClockSlack, agentdelivery.RelayWords)
 }
 
 // Routes serve the owner's Retry and Delete on a kept message.
-func (c *Component) Routes() { c.RoutesOn(c.host) }
+func (c *Component) Routes() {
+	if c == nil {
+		return
+	}
+	c.RoutesOn(c.host.Host)
+}
 
 // RoutesOn registers the kept-message routes through routes. Production supplies the kernel-backed route port;
 // component tests keep using Routes.
 func (c *Component) RoutesOn(routes platform.Routes) {
+	if c == nil || isNilValue(routes) {
+		return
+	}
 	find := func(w http.ResponseWriter, r *http.Request) (string, string, bool) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role"))
@@ -1686,14 +1785,14 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 		if !ok {
 			return
 		}
-		undeliveredbg.HandleRetry(w, r, c.host.Lang(r.Context()), sid, mid, func(ctx context.Context, sid, mid string) (found, signedOut bool, err error) {
+		undeliveredbg.HandleRetry(w, r, c.hostLang(r.Context()), sid, mid, func(ctx context.Context, sid, mid string) (found, signedOut bool, err error) {
 			ownerSid := c.actionConversationKey(ctx, sid, mid)
 			if ownerSid == "" {
 				return false, false, nil
 			}
-			b := &c.undelivered
-			b.mu.Lock()
-			defer b.mu.Unlock()
+			mu := c.bookLock()
+			mu.Lock()
+			defer mu.Unlock()
 			if c.LoadLocked(ctx) {
 				if m := c.KeptLocked(ownerSid, mid); m != nil {
 					found, signedOut = true, m.deleteOnly()
@@ -1714,9 +1813,9 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 		}, func() bool {
 			return c.logicalOwnerAction(w, r, sid, mid, true) || c.heldAction(w, r, sid, mid, true)
 		}, func(ctx context.Context) {
-			c.host.Publish(ctx)
+			c.hostPublish(ctx)
 			c.wakeUndelivered()
-		}, c.host.Logf)
+		}, c.hostLogf)
 	})
 	routes.Handle("DELETE /api/v1/assistant/conversations/{id}/undelivered/{msg}", func(w http.ResponseWriter, r *http.Request) {
 		sid, mid, ok := find(w, r)
@@ -1725,7 +1824,7 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 		}
 		var inDoubt bool
 		ownerSid := c.actionConversationKey(r.Context(), sid, mid)
-		undeliveredbg.HandleDelete(w, r, c.host.Lang(r.Context()), sid, mid, func(string) bool {
+		undeliveredbg.HandleDelete(w, r, c.hostLang(r.Context()), sid, mid, func(string) bool {
 			return ownerSid != "" && c.sendingFor(ownerSid)
 		}, func(_, mid string) (string, bool) {
 			if ownerSid == "" {
@@ -1746,9 +1845,9 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 			if !inDoubt && machine != "" {
 				c.settleReaction(ctx, machine, actualSid, mid, assistantwire.ConversationFailed)
 			}
-			c.host.Publish(ctx)
+			c.hostPublish(ctx)
 			if machine != "" && !c.HasWaiting(actualSid) {
-				c.host.DrainQueued(machine, actualSid)
+				c.drainQueued(machine, actualSid)
 			}
 		})
 	})
@@ -1757,7 +1856,7 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 		if !ok {
 			return
 		}
-		undeliveredbg.HandleStopAndSend(w, r, c.host.Lang(r.Context()), sid, mid, undeliveredStopOps{c})
+		undeliveredbg.HandleStopAndSend(w, r, c.hostLang(r.Context()), sid, mid, undeliveredStopOps{c})
 	})
 }
 
@@ -1765,14 +1864,15 @@ type undeliveredStopOps struct{ s *Component }
 
 func (o undeliveredStopOps) BeginStop(ctx context.Context, sid, mid string) (string, int, error) {
 	b := &o.s.undelivered
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	mu := o.s.bookLock()
+	mu.Lock()
+	defer mu.Unlock()
 	var m *KeptMessage
 	if !b.sending[sid] && o.s.LoadLocked(ctx) {
 		m = o.s.KeptLocked(sid, mid)
 	}
 	blocked := m != nil && m.State == proto.UndeliveredWaiting && (m.Blocker == proto.UndeliveredBlockerBackgroundTasks || m.WaitBackground)
-	if status, err := undeliveredbg.CheckStopEligible(o.s.host.Lang(ctx), b.sending[sid], m != nil, m != nil && m.SignedOut, blocked); err != nil {
+	if status, err := undeliveredbg.CheckStopEligible(o.s.hostLang(ctx), b.sending[sid], m != nil, m != nil && m.SignedOut, blocked); err != nil {
 		return "", status, err
 	}
 	b.sending[sid] = true
@@ -1780,20 +1880,22 @@ func (o undeliveredStopOps) BeginStop(ctx context.Context, sid, mid string) (str
 }
 
 func (o undeliveredStopOps) EndStop(sid string) {
-	o.s.undelivered.mu.Lock()
+	mu := o.s.bookLock()
+	mu.Lock()
 	delete(o.s.undelivered.sending, sid)
-	o.s.undelivered.mu.Unlock()
+	mu.Unlock()
 }
 
 func (o undeliveredStopOps) CallStop(ctx context.Context, machine string, p assistantwire.StopBackgroundTasksParams) (assistantwire.StopBackgroundTasksResult, error) {
 	var res assistantwire.StopBackgroundTasksResult
-	return res, o.s.host.Call(ctx, machine, assistantwire.DeviceAssistantStopBackgroundTasks, p, &res)
+	return res, o.s.hostCall(ctx, machine, assistantwire.DeviceAssistantStopBackgroundTasks, p, &res)
 }
 
 func (o undeliveredStopOps) FinishStop(ctx context.Context, sid, mid string, stopped []string, now time.Time) error {
 	b := &o.s.undelivered
-	b.mu.Lock()
-	defer func() { delete(b.sending, sid); b.mu.Unlock() }()
+	mu := o.s.bookLock()
+	mu.Lock()
+	defer func() { delete(b.sending, sid); mu.Unlock() }()
 	if !o.s.LoadLocked(ctx) {
 		return nil
 	}
@@ -1817,10 +1919,10 @@ func (o undeliveredStopOps) FinishStop(ctx context.Context, sid, mid string, sto
 }
 
 func (o undeliveredStopOps) AfterStop(ctx context.Context) {
-	o.s.host.Publish(ctx)
+	o.s.hostPublish(ctx)
 	o.s.wakeUndelivered()
 }
-func (o undeliveredStopOps) Logf(format string, args ...any) { o.s.host.Logf(format, args...) }
+func (o undeliveredStopOps) Logf(format string, args ...any) { o.s.hostLogf(format, args...) }
 
 // heldAction is Retry (retry) or Delete on a held Agent message (internal/devices held.go, #10661).
 func (c *Component) heldAction(w http.ResponseWriter, r *http.Request, sid, mid string, retry bool) bool {

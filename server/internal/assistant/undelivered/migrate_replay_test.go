@@ -31,6 +31,7 @@ func newMigrateReplayBook(t *testing.T) (*Component, *migrateReplayHost) {
 	h := &migrateReplayHost{
 		fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t), mu: mu},
 	}
+	h.messageParams = h.recordMessageParams
 	h.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
 		if method == assistantwire.DeviceSessionSend {
 			h.recMu.Lock()
@@ -39,10 +40,10 @@ func newMigrateReplayBook(t *testing.T) (*Component, *migrateReplayHost) {
 		}
 		return nil, nil
 	})
-	return New(h, mu), h
+	return New(h, mu, h.options()...), h
 }
 
-func (h *migrateReplayHost) MessageParams(_ context.Context, p assistantwire.SendParams, _ bool) (map[string]any, error) {
+func (h *migrateReplayHost) recordMessageParams(_ context.Context, p assistantwire.SendParams, _ bool) (map[string]any, error) {
 	h.recMu.Lock()
 	h.msgParams = append(h.msgParams, maps.Clone(p.Params))
 	h.recMu.Unlock()
@@ -106,7 +107,7 @@ func TestKeptMigrateAuthModePersistsAndReplays(t *testing.T) {
 			}
 
 			// Reload from persisted MemStore to verify migrate_auth_mode survives manager restarts.
-			reloaded := New(h, new(sync.Mutex))
+			reloaded := New(h, new(sync.Mutex), h.options()...)
 			views, ok := reloaded.Views(context.Background())
 			if !ok || len(views["conv1"]) != 1 {
 				t.Fatalf("reloaded views = %+v (%v), want 1 entry", views, ok)
@@ -409,7 +410,7 @@ func TestRapidKeptMigrateAuthModeInvariants(t *testing.T) {
 			rt.Fatalf("KeepUndelivered: %v", err)
 		}
 
-		reloaded := New(h, new(sync.Mutex))
+		reloaded := New(h, new(sync.Mutex), h.options()...)
 		reloaded.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 		msgParams, sent := h.recorded()
 		if len(msgParams) != 1 || len(sent) != 1 {

@@ -48,11 +48,11 @@ func newSegmentBook(t *testing.T, conv *db.LogicalConversation) (*Component, *se
 	t.Helper()
 	base := &fakeHost{FakeBase: platformtest.NewBase(t), mu: new(sync.Mutex)}
 	host := &segmentResolverHost{fakeHost: base, conv: conv}
-	c := New(host, host.mu, WithCollaborators(
+	c := New(host, host.mu, append(base.options(), WithCollaborators(
 		func() ports.Devices { return nil },
 		func() ports.Hub { return host.hub },
 		nil, nil, nil, nil,
-	))
+	))...)
 	c.host.logicalResolveFn = host.LogicalInputConversation
 	return c, host
 }
