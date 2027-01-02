@@ -284,7 +284,7 @@ func (c *ctx) spaceFold() wire.Section {
 		{Type: wire.ComponentField, Name: "about", Label: "简介", Kind: wire.FieldKindText, Value: sp.About,
 			Placeholder: "一句话说明这个空间记什么，例如 家里每月的订阅"},
 		button("保存", &wire.Action{ID: "save", Submit: true}, wire.ButtonRoleNormal),
-		button("删除空间", &wire.Action{ID: "drop", Confirm: fmt.Sprintf(
+		button("删除空间", &wire.Action{ID: "drop:" + sp.ID, Confirm: fmt.Sprintf(
 			"删除空间「%s」？里面的 %d 个分类和全部 %d 条会一起删除，不能撤销。", sp.Name, len(sp.Types), len(sp.Entities))}, wire.ButtonRoleDestructive),
 	}}
 }

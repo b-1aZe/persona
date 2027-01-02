@@ -82,8 +82,9 @@ type ctx struct {
 var (
 	errKeep             = errors.New("keep")
 	errNilRequest       = errors.New("spaces ui: missing request")
-	errMissingSpace     = errors.New("找不到这个空间，它可能刚被删掉了。请刷新后再看")
-	errCrossSpaceEntity = errors.New("找不到这一条，它可能刚被删掉了，或不在当前空间里。请返回列表再看")
+	errMissingSpace     = errors.New(uiMessages["zh-Hans"]["missing_space"])
+	errCrossSpaceEntity = errors.New(uiMessages["zh-Hans"]["cross_space_entity"])
+	errMissingEntity    = errors.New(uiMessages["zh-Hans"]["missing_entity"])
 )
 
 func checkCtx(ctx context.Context) error {
@@ -110,7 +111,8 @@ var actions = map[string]func(c *ctx, arg string) (*wire.ActionResult, error){
 	"save":   actSave,
 	"drop":   actDrop,
 	"back":   actBack,
-	// Itinerary changes. Reads and navigation use View.
+	// Itinerary navigation and changes. Reads and navigation use View.
+	"itinerary":  actItinerary,
 	"trip_pack":  actPack,
 	"trip_apply": actMove,
 	"trip_undo":  actMove,
@@ -141,7 +143,12 @@ var actions = map[string]func(c *ctx, arg string) (*wire.ActionResult, error){
 // serializing the whole base.
 var readActions = map[string]bool{
 	"tab": true, "view": true, "search": true, "more": true, "fold": true,
-	"space": true, "new": true, "cancel": true, "back": true,
+	"space": true, "new": true, "cancel": true, "back": true, "itinerary": true,
+}
+
+// spaceReadActions navigate or open folds within the currently shown space.
+var spaceReadActions = map[string]bool{
+	"tab": true, "view": true, "search": true, "more": true, "fold": true, "itinerary": true,
 }
 
 // Page draws the nav page for the request.
@@ -191,9 +198,6 @@ func (a *App) Act(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, er
 	}
 	c := newCtx(a, r)
 	key, arg, _ := strings.Cut(r.Action, ":")
-	if key == "itinerary" {
-		return a.navigateTrip(ctx, c, arg)
-	}
 	fn, ok := actions[key]
 	if !ok {
 		v, err := a.render(ctx, c)
@@ -219,7 +223,15 @@ func (a *App) Act(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, er
 				return err
 			}
 			c.b = b
-			c.resolve()
+			if spaceReadActions[key] {
+				requireEntity := key == "itinerary" || (key == "fold" && c.st.E != "")
+				if err := c.resolveScoped(requireEntity); err != nil {
+					refused = err
+					return nil
+				}
+			} else {
+				c.resolve()
+			}
 			res, refused = fn(c, arg)
 			return nil
 		})
@@ -229,7 +241,9 @@ func (a *App) Act(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, er
 				return err
 			}
 			c.b = b
-			if err := c.resolveMutation(key); err != nil {
+			if key == "create" {
+				c.resolve()
+			} else if err := c.resolveScoped(false); err != nil {
 				refused = err
 				return errKeep
 			}
@@ -255,11 +269,15 @@ func (a *App) Act(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, er
 	switch {
 	case refused != nil:
 		c.st = st0
-		if errors.Is(refused, errCrossSpaceEntity) || errors.Is(refused, errMissingSpace) {
+		switch {
+		case errors.Is(refused, errMissingSpace):
+			c.st = state{S: st0.S}
+		case errors.Is(refused, errCrossSpaceEntity), errors.Is(refused, errMissingEntity):
 			c.st.E = ""
 			c.st.J = nil
+			c.st.F = ""
 		}
-		res = &wire.ActionResult{Toast: toastOf(refused)}
+		res = &wire.ActionResult{Toast: c.toastError(refused)}
 	case err != nil && !errors.Is(err, errKeep):
 		return nil, err
 	}
@@ -385,22 +403,17 @@ func (c *ctx) route() (*wire.View, error) {
 	return c.overview()
 }
 
-func (c *ctx) hasSpace(id string) bool {
-	if id == "" {
-		return false
-	}
-	_, err := c.b.Space(id)
-	return err == nil
-}
-
-// resolve finds the entity and the space the state names. An entity id that is
-// not in the base—or that belongs to a different space than an existing S—is
-// dropped so a state scoped to one space never crosses into another.
+// resolve finds the entity and the space the state names. When S is explicitly
+// set, E must belong to S; if S was deleted or E belongs to another space, E,
+// J, and F are cleared so a state scoped to one space never crosses into
+// another. An empty S with E still opens E in its owning space. When a named
+// space no longer exists and the view falls back to another space, space-scoped
+// navigation, editor, search, and fold state are cleared.
 func (c *ctx) resolve() {
 	c.e = nil
 	if c.st.E != "" {
 		if sp, e, err := c.b.Find(c.st.E); err == nil {
-			if c.st.S == "" || sp.ID == c.st.S || !c.hasSpace(c.st.S) {
+			if c.st.S == "" || sp.ID == c.st.S {
 				c.open(sp)
 				c.e = e
 				return
@@ -408,22 +421,24 @@ func (c *ctx) resolve() {
 		}
 		c.st.E = ""
 		c.st.J = nil
+		c.st.F = ""
 	}
-	c.open(c.pickSpace())
+	prev := c.st.S
+	sp := c.pickSpace()
+	if prev != "" && (sp == nil || sp.ID != prev) {
+		c.st = state{C: c.st.C}
+	}
+	c.open(sp)
 }
 
-// resolveMutation resolves the target space and entity for a mutating action
-// without falling back to another space when the state explicitly named a
-// space that was deleted or that does not own the target entity.
-func (c *ctx) resolveMutation(key string) error {
-	if key == "create" {
-		c.resolve()
-		return nil
-	}
+// resolveScoped resolves the target space and entity once for space-scoped read
+// and write actions without silently falling back to another space when S was
+// deleted or does not own E. When requireEntity is true, a missing entity
+// fails closed with errMissingEntity.
+func (c *ctx) resolveScoped(requireEntity bool) error {
 	c.e = nil
 	if c.st.E != "" {
-		sp, e, err := c.b.Find(c.st.E)
-		if err == nil {
+		if sp, e, err := c.b.Find(c.st.E); err == nil {
 			if c.st.S != "" && sp.ID != c.st.S {
 				return errCrossSpaceEntity
 			}
@@ -432,16 +447,7 @@ func (c *ctx) resolveMutation(key string) error {
 			return nil
 		}
 		c.st.E = ""
-		if c.st.S != "" {
-			sp, err := c.b.Space(c.st.S)
-			if err != nil {
-				return errMissingSpace
-			}
-			c.open(sp)
-			return nil
-		}
-		c.open(c.pickSpace())
-		return nil
+		c.st.J = nil
 	}
 	if c.st.S != "" {
 		sp, err := c.b.Space(c.st.S)
@@ -449,10 +455,25 @@ func (c *ctx) resolveMutation(key string) error {
 			return errMissingSpace
 		}
 		c.open(sp)
-		return nil
+	} else {
+		c.open(c.pickSpace())
 	}
-	c.open(c.pickSpace())
+	if requireEntity {
+		return errMissingEntity
+	}
 	return nil
+}
+
+func (c *ctx) toastError(err error) string {
+	switch {
+	case errors.Is(err, errMissingSpace):
+		return uiMessage(c.r.Locale, "missing_space")
+	case errors.Is(err, errCrossSpaceEntity):
+		return uiMessage(c.r.Locale, "cross_space_entity")
+	case errors.Is(err, errMissingEntity):
+		return uiMessage(c.r.Locale, "missing_entity")
+	}
+	return toastOf(err)
 }
 
 // open makes sp the space shown, with its index. A nil space shows none.
@@ -667,10 +688,16 @@ func actSave(c *ctx, _ string) (*wire.ActionResult, error) {
 	return &wire.ActionResult{Toast: "已保存"}, nil
 }
 
-// actDrop deletes the space shown, with everything in it. The state then shows the first space left, or the welcome.
-func actDrop(c *ctx, _ string) (*wire.ActionResult, error) {
+// actDrop deletes the space shown, with everything in it, only when the action
+// carries the exact target space id that was confirmed. The state then shows
+// the first space left, or the welcome.
+func actDrop(c *ctx, arg string) (*wire.ActionResult, error) {
 	if c.sp == nil {
 		return nil, errors.New("还没有空间，没有可以删除的")
+	}
+	target := strings.TrimSpace(arg)
+	if target == "" || target != c.sp.ID {
+		return nil, errMissingSpace
 	}
 	name := c.sp.Name
 	if err := c.b.DropSpace(c.sp.ID); err != nil {

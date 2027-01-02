@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -11,12 +10,10 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// Page switches, pagination and previews need only a snapshot. In
-// particular they must not take the write lock or serialize the whole base.
-func (a *App) navigateTrip(ctx context.Context, c *ctx, arg string) (*wire.ActionResult, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, err
-	}
+// actItinerary updates itinerary navigation state for a verified trip entity.
+// It runs through readActions under Storage.View so it never takes the write
+// lock and shares the same strict space/entity ownership checks as other actions.
+func actItinerary(c *ctx, arg string) (*wire.ActionResult, error) {
 	if arg == "open" {
 		c.st.J = &journeyState{Tab: "days"}
 	}
@@ -38,18 +35,15 @@ func (a *App) navigateTrip(ctx context.Context, c *ctx, arg string) (*wire.Actio
 	case choice == "cancel":
 		j.Moving, j.Page, j.Draft, j.Preview = false, 0, "", ""
 	case choice == "preview" && j.Moving:
-		j.Page, j.Draft, j.Preview = 0, strings.TrimSpace(c.r.Values["departure"]), ""
-		if j.Draft == "" {
+		draft := strings.TrimSpace(c.r.Values["departure"])
+		if draft == "" {
 			return &wire.ActionResult{Toast: c.tr("bad_dates")}, nil
 		}
+		j.Page, j.Draft, j.Preview = 0, draft, ""
 	case choice != "open":
 		return &wire.ActionResult{Toast: c.tr("missing")}, nil
 	}
-	v, err := a.render(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-	return &wire.ActionResult{View: v}, nil
+	return nil, nil
 }
 
 func (c *ctx) movePage(v *wire.View, t *travel.Trip) *wire.View {
