@@ -38,32 +38,17 @@ func NewInfoTag(base platform.Base, sessions platform.SessionLookup, p InfoTagPo
 		portCheck{"TrackFocus", p.TrackFocus != nil},
 		portCheck{"Waiting", p.Waiting != nil},
 	)
-	return infotag.New(infoTagHost{Base: base, SessionLookup: sessions, infoTagPorts: p})
+	return infotag.New(
+		infoTagHost{Base: base, SessionLookup: sessions},
+		infotag.WithBooks(p.Answers, p.Waiting),
+		infotag.WithTracks(p.Categories, p.ConversationSpace, p.TrackFloor, p.TrackFocus),
+		infotag.WithModels(p.Models),
+	)
 }
 
 type infoTagHost struct {
 	platform.Base
 	platform.SessionLookup
-	infoTagPorts
 }
 
-func (h infoTagHost) Answers() *infotagcap.Cache { return h.infoTagPorts.Answers }
-func (h infoTagHost) Categories() ([]string, int) {
-	return h.infoTagPorts.Categories()
-}
-
-func (h infoTagHost) ConversationSpace(ctx context.Context, sid string) (string, bool) {
-	return h.infoTagPorts.ConversationSpace(ctx, sid)
-}
-
-func (h infoTagHost) Models() *models.Component { return h.infoTagPorts.Models() }
-
-func (h infoTagHost) TrackFloor(ctx context.Context, space string) ([]string, bool) {
-	return h.infoTagPorts.TrackFloor(ctx, space)
-}
-
-func (h infoTagHost) TrackFocus(ctx context.Context, space string) ([]string, []string, bool) {
-	return h.infoTagPorts.TrackFocus(ctx, space)
-}
-
-func (h infoTagHost) Waiting() *infotagwait.Book { return h.infoTagPorts.Waiting }
+var _ infotag.Host = infoTagHost{}

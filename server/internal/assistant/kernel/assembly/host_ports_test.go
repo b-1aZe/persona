@@ -1132,14 +1132,39 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 		}
 	})
 	t.Run("NewInfoTag", func(t *testing.T) {
+		ctx := t.Context()
+		var (
+			catCalls    int
+			spaceSid    string
+			floorSpace  string
+			focusSpace  string
+			modelsCalls int
+		)
+		waiting := &infotagwait.Book{}
+		waiting.Set("s1", true)
 		full := InfoTagPorts{
-			Answers:           &infotagcap.Cache{},
-			Categories:        func() ([]string, int) { return nil, 1 },
-			ConversationSpace: func(context.Context, string) (string, bool) { return "", false },
-			Models:            func() *models.Component { return nil },
-			TrackFloor:        func(context.Context, string) ([]string, bool) { return nil, false },
-			TrackFocus:        func(context.Context, string) ([]string, []string, bool) { return nil, nil, false },
-			Waiting:           &infotagwait.Book{},
+			Answers: &infotagcap.Cache{},
+			Categories: func() ([]string, int) {
+				catCalls++
+				return []string{"finance", "health"}, 7
+			},
+			ConversationSpace: func(_ context.Context, sid string) (string, bool) {
+				spaceSid = sid
+				return "health", true
+			},
+			Models: func() *models.Component {
+				modelsCalls++
+				return nil
+			},
+			TrackFloor: func(_ context.Context, space string) ([]string, bool) {
+				floorSpace = space
+				return []string{"health"}, space == "health"
+			},
+			TrackFocus: func(_ context.Context, space string) ([]string, []string, bool) {
+				focusSpace = space
+				return []string{"health"}, []string{"finance"}, space == "health"
+			},
+			Waiting: waiting,
 		}
 		assertMissingPortPanic(t, "Base", func() { NewInfoTag(nil, nonNilSessions, full) })
 		assertMissingPortPanic(t, "SessionLookup", func() { NewInfoTag(nonNilBase, nil, full) })
@@ -1152,8 +1177,21 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"TrackFocus", func(p *InfoTagPorts) { p.TrackFocus = nil }},
 			{"Waiting", func(p *InfoTagPorts) { p.Waiting = nil }},
 		}, func(p InfoTagPorts) { NewInfoTag(nonNilBase, nonNilSessions, p) })
-		if NewInfoTag(nonNilBase, nonNilSessions, full) == nil {
+		comp := NewInfoTag(nonNilBase, nonNilSessions, full)
+		if comp == nil {
 			t.Fatal("NewInfoTag returned nil")
+		}
+		cats, tagged, ok := comp.CategoryState(ctx, "s1")
+		if !ok || tagged || len(cats) != 1 || cats[0] != "health" || spaceSid != "s1" || floorSpace != "health" || catCalls == 0 {
+			t.Fatalf("NewInfoTag CategoryState delegation failed: cats=%v tagged=%v ok=%v spaceSid=%q floorSpace=%q catCalls=%d",
+				cats, tagged, ok, spaceSid, floorSpace, catCalls)
+		}
+		focus := comp.Focus(ctx, "health")
+		if len(focus) != 2 || focus[0] != "finance" || focus[1] != "health" || focusSpace != "health" {
+			t.Fatalf("NewInfoTag Focus delegation failed: focus=%v focusSpace=%q", focus, focusSpace)
+		}
+		if _, err := comp.Tag(ctx, "hello", nil, time.Second); err == nil || modelsCalls == 0 {
+			t.Fatalf("NewInfoTag Models delegation failed: err=%v modelsCalls=%d", err, modelsCalls)
 		}
 	})
 

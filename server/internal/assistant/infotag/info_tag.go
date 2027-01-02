@@ -60,7 +60,7 @@ const NoneTagged = ""
 // normalize is cats as the manager keeps them: known ones only, each once, in order. ok is false when one was not a
 // known category (it is left out).
 func (c *Component) normalize(cats []string) (out []string, ok bool) {
-	known, _ := c.host.Categories()
+	known, _ := c.categories()
 	return infotagcap.Normalize(cats, known)
 }
 
@@ -69,26 +69,27 @@ func (c *Component) normalize(cats []string) (out []string, ok bool) {
 // ever tagged (the store keeps a row for it, NoneTagged for none found). ok is false when they could not all be told
 // (its track or the store could not be read): a use outside its track takes it then for sensitive.
 func (c *Component) CategoryState(ctx context.Context, sid string) (cats []string, tagged, ok bool) {
-	space, known := c.host.ConversationSpace(ctx, sid)
+	space, known := c.conversationSpace(ctx, sid)
 	return c.CategoryStateIn(ctx, sid, space, known)
 }
 
 // PendingClear limits reuse to turns still awaiting classification.
 func (c *Component) PendingClear(ctx context.Context, sid string) bool {
-	return c.host.Waiting().Has(sid) && c.ConfirmedClear(ctx, sid)
+	w := c.waiting()
+	return w != nil && w.Has(sid) && c.ConfirmedClear(ctx, sid)
 }
 
 // ConfirmedClear requires an explicit completed classification in the main
 // space. An empty normalized list alone can also mean no history, a removed
 // category or an unknown category. Recheck after recall in case tagging settled.
 func (c *Component) ConfirmedClear(ctx context.Context, sid string) bool {
-	if _, ok := c.host.Store().(CategoryStore); !ok || sid == "" {
+	if _, ok := c.hostStore().(CategoryStore); !ok || sid == "" {
 		return false
 	}
-	if space, known := c.host.ConversationSpace(ctx, sid); !known || space != "" {
+	if space, known := c.conversationSpace(ctx, sid); !known || space != "" {
 		return false
 	}
-	if floor, ok := c.host.TrackFloor(ctx, ""); !ok || len(floor) > 0 {
+	if floor, ok := c.trackFloor(ctx, ""); !ok || len(floor) > 0 {
 		return false
 	}
 	rows, err := c.rows(ctx, sid)
@@ -97,15 +98,15 @@ func (c *Component) ConfirmedClear(ctx context.Context, sid string) bool {
 
 // CategoryStateIn is CategoryState of conversation sid of track space, known telling whether its track is.
 func (c *Component) CategoryStateIn(ctx context.Context, sid, space string, known bool) (cats []string, tagged, ok bool) {
-	floor, registered := c.host.TrackFloor(ctx, space)
+	floor, registered := c.trackFloor(ctx, space)
 	cats = append(cats, floor...)
 	ok = known && registered
-	if st, durable := c.host.Store().(CategoryStore); durable && sid != "" {
+	if st, durable := c.hostStore().(CategoryStore); durable && sid != "" {
 		rctx, cancel := context.WithTimeout(ctx, StoreTimeout)
 		rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{sid})
 		cancel()
 		if err != nil {
-			c.host.Logf("info categories: read %s: %v", sid, err)
+			c.hostLogf("info categories: read %s: %v", sid, err)
 			ok = false
 		}
 		for _, r := range rows[sid] {
@@ -123,7 +124,7 @@ func (c *Component) CategoryStateIn(ctx context.Context, sid, space string, know
 // category the user took away is not added back unless by is the user. Unknown categories are left out.
 func (c *Component) tagConversation(ctx context.Context, sid string, cats []string, by, model string) error {
 	cats, _ = c.normalize(cats)
-	st, durable := c.host.Store().(CategoryStore)
+	st, durable := c.hostStore().(CategoryStore)
 	if !durable || sid == "" || len(cats) == 0 {
 		return nil
 	}
@@ -133,16 +134,20 @@ func (c *Component) tagConversation(ctx context.Context, sid string, cats []stri
 }
 
 // TurnStart starts tagging the turn of assistant conversation machine/sid that just ended, in the background and
-// within the turn's budget, when the conversation waits for that (Host.Waiting); a send joins the run.
+// within the turn's budget, when the conversation waits for that (WithBooks' waiting); a send joins the run.
 func (c *Component) TurnStart(ctx context.Context, machine, sid string) {
-	c.host.Waiting().Start(ctx, sid, c.Latest(machine, sid, turnTimeout))
+	if w := c.waiting(); w != nil {
+		w.Start(ctx, sid, c.Latest(machine, sid, turnTimeout))
+	}
 }
 
 // TurnSettled tags the turn of assistant conversation machine/sid that just ended, unless a send or the run its end
 // started (TurnStart) already tagged it (Latest, shared through infotagwait); a meeting's batch is no turn here (the
 // root's turnEnded).
 func (c *Component) TurnSettled(ctx context.Context, machine, sid string) {
-	c.host.Waiting().Resolve(ctx, sid, turnTimeout+StoreTimeout, c.Latest(machine, sid, turnTimeout))
+	if w := c.waiting(); w != nil {
+		w.Resolve(ctx, sid, turnTimeout+StoreTimeout, c.Latest(machine, sid, turnTimeout))
+	}
 }
 
 // Latest tags the latest turn of assistant conversation machine/sid within timeout: what the user said and the reply,
@@ -152,12 +157,12 @@ func (c *Component) TurnSettled(ctx context.Context, machine, sid string) {
 // its track's defaults kept as its own (keepFloor).
 func (c *Component) Latest(machine, sid string, timeout time.Duration) func(context.Context) bool {
 	return func(ctx context.Context) bool {
-		if _, durable := c.host.Store().(CategoryStore); !durable {
+		if _, durable := c.hostStore().(CategoryStore); !durable {
 			return true
 		}
-		sess, ok := c.host.DecoratedSession(machine, sid)
+		sess, ok := c.hostDecoratedSession(machine, sid)
 		if !ok {
-			sess, ok = c.host.Session(ctx, machine, sid)
+			sess, ok = c.hostSession(ctx, machine, sid)
 		}
 		if !ok || !sess.Assistant || sess.Starting {
 			return !(ok && sess.Assistant) // a conversation still starting is tagged at its turn's end
@@ -168,13 +173,17 @@ func (c *Component) Latest(machine, sid string, timeout time.Duration) func(cont
 		if rows, err := c.rows(ctx, sid); err == nil {
 			if floor, ok := c.covers(ctx, sid, rows); ok {
 				if err := c.keepFloor(ctx, sid, floor, rows); err != nil {
-					c.host.Logf("info categories: tag %s: %v", sid, err)
+					c.hostLogf("info categories: tag %s: %v", sid, err)
 					return false
 				}
 				return true
 			}
 		}
-		ask, answer, turnItems, err := turnread.Last(ctx, c.host, machine, sid)
+		h := c.hostBase()
+		if h == nil {
+			return false
+		}
+		ask, answer, turnItems, err := turnread.Last(ctx, h, machine, sid)
 		if err != nil {
 			return false
 		}
@@ -185,34 +194,40 @@ func (c *Component) Latest(machine, sid string, timeout time.Duration) func(cont
 		// Native transcript close only: a pre-read session status must not invent a turn identity.
 		turnID, _ := transcript.LastTurnEnd(turnItems)
 		focus := c.Focus(ctx, spaceOf(sess))
-		fp, fpErr := c.host.Models().ModelFingerprint(ctx, models.PurposeInfoTag)
-		answers := c.host.Answers()
+		mc := c.models()
+		if mc == nil {
+			return false
+		}
+		fp, fpErr := mc.ModelFingerprint(ctx, models.PurposeInfoTag)
+		answers := c.answers()
 		capKey := ""
 		if fpErr == nil {
-			_, version := c.host.Categories()
+			_, version := c.categories()
 			capKey = infotagcap.Key(version, fp, strings.Join(focus, ","), text)
-			if cached, ok := answers.Get(capKey); ok {
-				answers.RecordSuccess(sid)
-				if err := c.keepTurnTags(ctx, sid, cached); err != nil {
-					c.host.Logf("info categories: tag %s: %v", sid, err)
-					return false
+			if answers != nil {
+				if cached, ok := answers.Get(capKey); ok {
+					answers.RecordSuccess(sid)
+					if err := c.keepTurnTags(ctx, sid, cached); err != nil {
+						c.hostLogf("info categories: tag %s: %v", sid, err)
+						return false
+					}
+					return true // consume a successful local answer even if this sid was capped
 				}
-				return true // consume a successful local answer even if this sid was capped
-			}
-			now := time.Now()
-			allowed := false
-			if timeout < turnTimeout {
-				allowed = answers.BeforeShort(sid, fp, capKey, now)
-			} else {
-				allowed = answers.Before(sid, fp, capKey, now)
-			}
-			if !allowed {
-				if turnID == "" {
-					return false // no native closing identity: never turn a suppressed probe into a known floor
+				now := time.Now()
+				allowed := false
+				if timeout < turnTimeout {
+					allowed = answers.BeforeShort(sid, fp, capKey, now)
+				} else {
+					allowed = answers.Before(sid, fp, capKey, now)
 				}
-				fails := answers.Failures(sid)
-				c.host.Logf("info tag %s: failure cap after %d attempts; using the deterministic track floor", sid, fails)
-				return true // settle the waiter; CategoryStateIn merges the floor without a fake model-none row
+				if !allowed {
+					if turnID == "" {
+						return false // no native closing identity: never turn a suppressed probe into a known floor
+					}
+					fails := answers.Failures(sid)
+					c.hostLogf("info tag %s: failure cap after %d attempts; using the deterministic track floor", sid, fails)
+					return true // settle the waiter; CategoryStateIn merges the floor without a fake model-none row
+				}
 			}
 		}
 		var cats []string
@@ -227,29 +242,29 @@ func (c *Component) Latest(machine, sid string, timeout time.Duration) func(cont
 			// every sid independently and delay recovery); leave the turn waiting so the settle path retries once
 			// the cooldown's half-open probe clears. The resolve gate itself makes this a cheap local skip.
 			if models.IsTerminalModelCooldown(err) {
-				c.host.Logf("info tag %s: model cooldown skip: %v", sid, Failure(err))
+				c.hostLogf("info tag %s: model cooldown skip: %v", sid, Failure(err))
 				return false
 			}
 			shortDeadline := errors.Is(err, context.DeadlineExceeded) && timeout < turnTimeout
-			if fpErr == nil && !shortDeadline {
+			if fpErr == nil && !shortDeadline && answers != nil {
 				record := answers.RecordFailure
 				if timeout < turnTimeout {
 					record = answers.RecordShortFailure
 				}
 				if record(sid, fp, capKey, turnID, time.Now()) {
-					c.host.Logf("info tag %s: consecutive failure cap reached across turns", sid)
+					c.hostLogf("info tag %s: consecutive failure cap reached across turns", sid)
 					return true // the cap-reaching failure itself settles the waiter with the track floor
 				}
 			}
-			c.host.Logf("info tag %s: %v", sid, Failure(err))
+			c.hostLogf("info tag %s: %v", sid, Failure(err))
 			return false
 		}
 		if err == nil {
-			if fpErr == nil {
+			if fpErr == nil && answers != nil {
 				answers.RecordSuccess(sid)
 			}
 			if err := c.keepTurnTags(ctx, sid, cats); err != nil {
-				c.host.Logf("info categories: tag %s: %v", sid, err)
+				c.hostLogf("info categories: tag %s: %v", sid, err)
 				return false
 			}
 		}
@@ -259,7 +274,10 @@ func (c *Component) Latest(machine, sid string, timeout time.Duration) func(cont
 
 // rows are conversation sid's category rows, removed ones included.
 func (c *Component) rows(ctx context.Context, sid string) ([]db.InfoCategory, error) {
-	st, _ := c.host.Store().(CategoryStore)
+	st, ok := c.hostStore().(CategoryStore)
+	if !ok {
+		return nil, errHostUnavailable
+	}
 	rctx, cancel := context.WithTimeout(ctx, StoreTimeout)
 	defer cancel()
 	rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{sid})
@@ -270,8 +288,8 @@ func (c *Component) rows(ctx context.Context, sid string) ([]db.InfoCategory, er
 // is its track's default (floor), already tagged, or taken away by the user, which no tagger but the user adds back.
 // A conversation whose track cannot be told, a track the registry does not know, or an empty catalogue covers nothing.
 func (c *Component) covers(ctx context.Context, sid string, rows []db.InfoCategory) (floor []string, covered bool) {
-	space, placed := c.host.ConversationSpace(ctx, sid)
-	floor, registered := c.host.TrackFloor(ctx, space)
+	space, placed := c.conversationSpace(ctx, sid)
+	floor, registered := c.trackFloor(ctx, space)
 	if !placed || !registered || sid == "" {
 		return nil, false
 	}
@@ -279,7 +297,7 @@ func (c *Component) covers(ctx context.Context, sid string, rows []db.InfoCatego
 	for _, r := range rows {
 		have = append(have, r.Category)
 	}
-	known, _ := c.host.Categories()
+	known, _ := c.categories()
 	if len(known) == 0 {
 		return nil, false
 	}
@@ -314,7 +332,7 @@ func (c *Component) keepTurnTags(ctx context.Context, sid string, cats []string)
 	if len(cats) > 0 {
 		return c.tagConversation(ctx, sid, cats, ByModel, "")
 	}
-	st, durable := c.host.Store().(CategoryStore)
+	st, durable := c.hostStore().(CategoryStore)
 	if !durable {
 		return nil
 	}
@@ -327,7 +345,7 @@ func (c *Component) keepTurnTags(ctx context.Context, sid string, cats []string)
 // and its default categories, which everything from it carries anyway (the health space's focus stays health). None
 // for the main space or a track the registry does not know.
 func (c *Component) Focus(ctx context.Context, space string) []string {
-	defaults, tagFocus, ok := c.host.TrackFocus(ctx, space)
+	defaults, tagFocus, ok := c.trackFocus(ctx, space)
 	if !ok {
 		return nil
 	}
@@ -359,10 +377,14 @@ func (c *Component) Tag(ctx context.Context, text string, focus []string, timeou
 
 func (c *Component) tagResolved(ctx context.Context, text string, focus []string, timeout time.Duration, fp, key string) ([]string, error) {
 	focus, _ = c.normalize(focus)
-	known, version := c.host.Categories()
+	known, version := c.categories()
+	mc := c.models()
+	if mc == nil {
+		return nil, errModelsUnavailable
+	}
 	var err error
 	if fp == "" {
-		fp, err = c.host.Models().ModelFingerprint(ctx, models.PurposeInfoTag)
+		fp, err = mc.ModelFingerprint(ctx, models.PurposeInfoTag)
 		if err != nil {
 			return nil, err
 		}
@@ -370,18 +392,22 @@ func (c *Component) tagResolved(ctx context.Context, text string, focus []string
 	if key == "" {
 		key = infotagcap.Key(version, fp, strings.Join(focus, ","), text)
 	}
-	answers := c.host.Answers()
-	if cats, ok := answers.Get(key); ok {
-		return cats, nil
+	answers := c.answers()
+	if answers != nil {
+		if cats, ok := answers.Get(key); ok {
+			return cats, nil
+		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	// An answer naming a category the manager does not know keeps the known ones.
-	cats, err := infotagcap.TagInfoWith(cctx, c.host.Models().PurposeModel(models.PurposeInfoTag), text, focus, known)
+	cats, err := infotagcap.TagInfoWith(cctx, mc.PurposeModel(models.PurposeInfoTag), text, focus, known)
 	cancel()
 	if err != nil {
 		return nil, err
 	}
-	answers.Put(key, cats, cacheMax)
+	if answers != nil {
+		answers.Put(key, cats, cacheMax)
+	}
 	return cats, nil
 }
 
@@ -389,16 +415,20 @@ func (c *Component) tagResolved(ctx context.Context, text string, focus []string
 // It reports the resolved categories, whether the space is registered (known), whether a main-space CLI launcher
 // skipped tagging, and any synchronous tagging failure. Never expose the model error to callers of a tool.
 func (c *Component) ExitTag(ctx context.Context, text, sid, space string, budget time.Duration, enabled bool) (cats []string, known, cliSkipped bool, tagErr error) {
-	floor, known := c.host.TrackFloor(ctx, space)
+	floor, known := c.trackFloor(ctx, space)
 	text = strings.TrimSpace(text)
 	if !known || len(floor) > 0 || text == "" || !enabled {
 		return floor, known, false, nil
 	}
-	b, err := c.host.Models().ResolveModel(ctx, models.PurposeInfoTag)
+	mc := c.models()
+	if mc == nil {
+		return floor, true, false, errModelsUnavailable
+	}
+	b, err := mc.ResolveModel(ctx, models.PurposeInfoTag)
 	if err != nil {
 		return floor, true, false, nil
 	}
-	cfg, err := c.host.Models().ApiConfig(ctx, b)
+	cfg, err := mc.ApiConfig(ctx, b)
 	if err != nil || !cfg.Configured() {
 		return floor, true, false, nil
 	}
@@ -414,7 +444,7 @@ func (c *Component) ExitTag(ctx context.Context, text, sid, space string, budget
 		out, _ := c.normalize(append(got, floor...))
 		return out, true, false, nil
 	}
-	c.host.Logf("info tag: a text leaving %q: %v", sid, Failure(err))
+	c.hostLogf("info tag: a text leaving %q: %v", sid, Failure(err))
 	return floor, true, false, err
 }
 

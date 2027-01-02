@@ -19,9 +19,9 @@ import (
 // The categories the fake Host knows, in order.
 var fakeCategories = []string{"finance", "health", "work"}
 
-// fakeHost is the tagging's Host in its tests: the platform's fake (on a fakeStore), the categories above, and the
-// tracks a test gives it: each conversation's track, each track's floor and focus. A track it is not given is not
-// registered.
+// fakeHost is the tagging's Host and collaborator fixture in its tests: the platform's fake (on a fakeStore), the
+// categories above, and the tracks a test gives it: each conversation's track, each track's floor and focus. A track
+// it is not given is not registered.
 type fakeHost struct {
 	*platformtest.FakeBase
 	answers infotagcap.Cache
@@ -37,38 +37,43 @@ type fakeHost struct {
 
 var _ Host = (*fakeHost)(nil)
 
-func (h *fakeHost) Answers() *infotagcap.Cache { return &h.answers }
-
-func (h *fakeHost) Categories() ([]string, int) {
+func (h *fakeHost) categories() ([]string, int) {
 	if h.noCatalogue {
 		return nil, 1
 	}
 	return fakeCategories, 1
 }
 
-func (h *fakeHost) ConversationSpace(_ context.Context, sid string) (string, bool) {
+func (h *fakeHost) conversationSpace(_ context.Context, sid string) (string, bool) {
 	space, ok := h.spaces[sid]
 	return space, ok
 }
 
-func (h *fakeHost) Models() *models.Component {
+func (h *fakeHost) models() *models.Component {
 	if h.mc != nil {
 		return h.mc
 	}
 	return models.New(nil)
 }
 
-func (h *fakeHost) TrackFloor(_ context.Context, space string) ([]string, bool) {
+func (h *fakeHost) trackFloor(_ context.Context, space string) ([]string, bool) {
 	floor, ok := h.floors[space]
 	return floor, ok
 }
 
-func (h *fakeHost) TrackFocus(_ context.Context, space string) ([]string, []string, bool) {
+func (h *fakeHost) trackFocus(_ context.Context, space string) ([]string, []string, bool) {
 	floor, ok := h.floors[space]
 	return floor, h.focus[space], ok && space != ""
 }
 
-func (h *fakeHost) Waiting() *infotagwait.Book { return &h.waiting }
+func (h *fakeHost) component() *Component {
+	return New(
+		h,
+		WithBooks(&h.answers, &h.waiting),
+		WithTracks(h.categories, h.conversationSpace, h.trackFloor, h.trackFocus),
+		WithModels(h.models),
+	)
+}
 
 // fakeStore keeps the categories in memory, beside the platform's MemStore: the rows of each conversation, a category
 // the user took away kept as such.
@@ -125,7 +130,7 @@ func newFake(t *testing.T) (*Component, *fakeHost) {
 		store:    &fakeStore{MemStore: &platformtest.MemStore{}, rows: map[string][]db.InfoCategory{}},
 	}
 	h.SetStore(h.store)
-	return New(h), h
+	return h.component(), h
 }
 
 // New builds the tagging on a fake Host alone, so its tests compile and run without the assistant's root package,

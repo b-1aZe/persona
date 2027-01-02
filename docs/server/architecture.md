@@ -2366,11 +2366,12 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   text on its way out by the `info.tag` use, and the reads of those categories. `info_tag.go` moved with the codemod
   (`server/scripts/assistant_extract/infotag.map` has the replay command and the hand edits). It holds no state of its
   own: the kept answers with their failure book (`infotagcap`) and the turns waiting to be tagged (`infotagwait`) stay
-  the `Service`'s fields, which its `Host` hands over, so the `Service` gains no field and `service.go` is not edited.
-  The root makes it at each use through `infoTagOf(s)` (`info_use.go`), and `kernel/assembly` supplies its `Host` over
-  `platform.Base` and `platform.SessionLookup`. The `Host` asks in its own words: the categories the manager knows with
-  their version, a conversation's track, a track's floor and its focus (the registry entry's default categories and
-  tag focus), the models and the two books. The root keeps its own normalization of categories (`normalCategories`,
+  the `Service`'s fields, which construction options hand over, so the `Service` gains no field and `service.go` is not
+  edited. The root makes it at each use through `infoTagOf(s)` (`info_use.go`), and `kernel/assembly` supplies its
+  `Host` over `platform.Base` and `platform.SessionLookup` alongside construction-time collaborators (`WithBooks`,
+  `WithTracks`, `WithModels`) for the known categories and their version, a conversation's track, a track's floor and
+  focus (the registry entry's default categories and tag focus), the models and the two books. The root keeps its own
+  normalization of categories (`normalCategories`,
   in `track_registry.go`, which a dozen of its files call, `start.go` and `track_kinds.go` among them) and the uses of
   what was tagged (`info_use.go`). `service.go` calls the settled-turn entry in `info_use.go`, and
   `memory_assemble_entry.go` names `infotag.CategoryStore` and `infotag.StoreTimeout` directly. The root's integration

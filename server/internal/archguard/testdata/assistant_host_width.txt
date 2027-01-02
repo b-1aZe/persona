@@ -67,7 +67,7 @@ searchindex           0    # embeds platform.Base, platform.Routes
 suggestnext           0    # embeds platform.Base
 task/routes           0    # embeds platform.Base, platform.Routes
 tonecards             0    # embeds nothing
-infotag               7    # embeds platform.Base, platform.SessionLookup
+infotag               0    # embeds platform.Base, platform.SessionLookup
 managedworkspace      7    # embeds platform.Base
 missingreply          7    # embeds platform.Base, platform.SessionLookup
 spaceborrow           0    # embeds platform.Base
