@@ -22,6 +22,8 @@ func (h *mainEditHost) MainRoutineEditor(machine, self, originMachine, originSes
 func TestMainRoutineEdit(t *testing.T) {
 	defaults := TasksFrom(DefaultRoutines("en"), nil)
 	app := Task{ID: "app", Title: "App", Repeat: RepeatDaily, Time: "09:00", Prompt: "original", Enabled: true}
+	legacy := app
+	legacy.CreatedBy = "assistant"
 	former := app
 	former.CreatedBy, former.OriginMachineID, former.OriginSessionID = "assistant", "old-box", "former"
 	for _, tc := range []struct {
@@ -30,9 +32,12 @@ func TestMainRoutineEdit(t *testing.T) {
 		allow bool
 	}{
 		{"morning", defaults[0], true}, {"evening", defaults[1], true}, {"app", app, true}, {"former", former, true},
-		{"side", app, false}, {"direction", app, false}, {"wrong machine", app, false}, {"unknown space", app, false}, {"other space", app, false},
-		{"visitor", app, false}, {"not owner", app, false}, {"outward", app, false}, {"visitor task", app, false}, {"autonomous", app, false}, {"no request", app, false},
-		{"foreign origin", former, false}, {"partial", former, false}, {"legacy source", app, false}, {"unattributed assistant", app, false},
+		{"side", legacy, false}, {"direction", app, false}, {"wrong machine", app, false}, {"unknown space", app, false}, {"other space", app, false},
+		{"visitor", app, false}, {"not owner", app, false}, {"outward", app, false}, {"visitor task", app, false}, {"autonomous", legacy, false}, {"no request", legacy, false},
+		{"foreign origin", former, false}, {"partial", former, false}, {"legacy source", app, false}, {"unattributed assistant", legacy, true},
+		{"legacy former", legacy, true}, {"legacy conflict", legacy, false}, {"legacy partial", legacy, false}, {"legacy foreign", legacy, false},
+		{"device", former, false}, {"internal", former, false}, {"machine only", legacy, false},
+		{"creator changed", legacy, false}, {"source changed", legacy, false}, {"run changed", legacy, false}, {"mixed runs", legacy, false}, {"main runs", legacy, true}, {"partial run", legacy, false},
 		{"linked parent", former, false}, {"switch", former, false}, {"origin changed", former, false}, {"turn changed", app, false}, {"round started", app, false}, {"watch started", app, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,15 +76,49 @@ func TestMainRoutineEdit(t *testing.T) {
 				task.OriginMachineID = ""
 			case "legacy source":
 				task.MachineID, task.SessionID = "server", "side"
-			case "unattributed assistant":
-				task.CreatedBy = "assistant"
+			case "legacy former", "legacy conflict":
+				task.MachineID, task.SessionID = "old-box", "former"
+			case "legacy partial":
+				task.SessionID = "former"
+			case "legacy foreign":
+				task.MachineID, task.SessionID = "other", "former"
+			case "device":
+				task.CreatedBy = "device"
+			case "internal":
+				task.Internal = true
+			case "machine only":
+				task.OriginMachineID = "old-box"
 			}
 			sc := setTasks(c, task)
+			foreign := ScheduleRun{RefID: task.ID, OriginMachineID: "server", OriginSessionID: "side"}
+			switch tc.name {
+			case "main runs", "mixed runs", "run changed", "partial run", "legacy conflict":
+				sc.Mu.Lock()
+				sc.Runs = []ScheduleRun{{RefID: "other", OriginMachineID: "server", OriginSessionID: "side"}, {RefID: task.ID, OriginMachineID: "server", OriginSessionID: "main"}, {RefID: task.ID, OriginMachineID: "old-box", OriginSessionID: "former"}}
+				if tc.name == "mixed runs" || tc.name == "legacy conflict" {
+					sc.Runs = append(sc.Runs, foreign)
+				}
+				if tc.name == "partial run" {
+					sc.Runs[1].OriginSessionID = ""
+				}
+				sc.Mu.Unlock()
+			}
 			calls := 0
 			h.clean = func(context.Context, string, string) bool {
 				calls++
 				if calls == 2 {
 					switch tc.name {
+					case "creator changed", "source changed", "run changed":
+						sc.Mu.Lock()
+						switch tc.name {
+						case "creator changed":
+							sc.Tasks[0].CreatedBy = ""
+						case "source changed":
+							sc.Tasks[0].MachineID, sc.Tasks[0].SessionID = "old-box", "former"
+						case "run changed":
+							sc.Runs = append(sc.Runs, foreign)
+						}
+						sc.Mu.Unlock()
 					case "switch":
 						h.current = false
 					case "origin changed":
@@ -113,6 +152,18 @@ func TestMainRoutineEdit(t *testing.T) {
 	}
 }
 
+func TestMainRoutineEditPage(t *testing.T) {
+	c := newTestServiceSK(t, newFakeHubST().withMachine())
+	c.host = &mainEditHost{&toolTrustHost{hostST: c.host.(*hostST)}, true}
+	task := Task{ID: "rt", Repeat: RepeatDaily, PageID: "page", OriginMachineID: "old-box", OriginSessionID: "former"}
+	sc := setTasks(c, task)
+	sc.Mu.Lock()
+	defer sc.Mu.Unlock()
+	if c.mainRoutineEdit(t.Context(), "server", "main", task) {
+		t.Fatal("allowed page-bound routine")
+	}
+}
+
 func TestMainRoutineEditProperty(t *testing.T) {
 	c := newTestServiceSK(t, newFakeHubST().withMachine())
 	h := &mainEditHost{&toolTrustHost{hostST: c.host.(*hostST)}, true}
@@ -126,11 +177,31 @@ func TestMainRoutineEditProperty(t *testing.T) {
 		requested := rapid.Bool().Draw(r, "requested")
 		self := rapid.SampledFrom([]string{"main", "other"}).Draw(r, "caller")
 		task := Task{ID: "rt", Title: "Daily", Repeat: RepeatDaily, Time: "09:00", Prompt: "old", Enabled: true}
-		task.OriginMachineID = rapid.SampledFrom([]string{"", "old-box", "other"}).Draw(r, "machine")
-		task.OriginSessionID = rapid.SampledFrom([]string{"", "former", "foreign"}).Draw(r, "session")
-		setTasks(c, task)
+		task.CreatedBy = rapid.SampledFrom([]string{"", "assistant", "device"}).Draw(r, "creator")
+		source := rapid.SampledFrom([]string{"none", "origin", "legacy", "run"}).Draw(r, "source")
+		m := rapid.SampledFrom([]string{"", "old-box", "server"}).Draw(r, "machine")
+		id := rapid.SampledFrom([]string{"", "former", "main", "side"}).Draw(r, "session")
+		valid := m == "old-box" && id == "former"
+		var runs []ScheduleRun
+		switch source {
+		case "none":
+			valid = true
+		case "origin":
+			task.OriginMachineID, task.OriginSessionID = m, id
+		case "legacy":
+			task.MachineID, task.SessionID = m, id
+			valid = valid || id == ""
+		case "run":
+			runs = []ScheduleRun{{RefID: task.ID, OriginMachineID: m, OriginSessionID: id}}
+			valid = valid || m == "server" && id == "main"
+		}
+		sc := setTasks(c, task)
+		sc.Mu.Lock()
+		sc.Runs = runs
+		sc.Mu.Unlock()
 		_, err := c.ToolScheduleRoutine(context.Background(), "server", self, []byte(fmt.Sprintf(`{"id":"rt","prompt":"new","user_requested":%t}`, requested)))
-		want := clean && requested && self == "main" && ((task.OriginMachineID == "" && task.OriginSessionID == "") || (task.OriginMachineID == "old-box" && task.OriginSessionID == "former"))
+		creator := (source == "origin" || source == "legacy") && m == "server" && id == self
+		want := creator || clean && requested && self == "main" && task.CreatedBy != "device" && (valid || m == "" && id == "")
 		if (err == nil) != want {
 			r.Fatalf("want allowed=%v, err=%v", want, err)
 		}

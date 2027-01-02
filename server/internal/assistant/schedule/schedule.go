@@ -1881,7 +1881,7 @@ type mainRoutineEditor interface {
 	MainRoutineEditor(machine, self, originMachine, originSession string) bool
 }
 
-var errRoutineEditor = errors.New("this conversation cannot change the routine's prompt or execution")
+var errRoutineEditor = errors.New("only the creating conversation, a verified run of this routine, or the main conversation on the owner's request can change its prompt or execution")
 
 // A main edit grants no creator authority to the main conversation or future runs.
 func (s *Component) mainRoutineEdit(ctx context.Context, machine, self string, task Task) bool {
@@ -1890,8 +1890,7 @@ func (s *Component) mainRoutineEdit(ctx context.Context, machine, self string, t
 		(!task.Calendar() && task.Repeat != RepeatInterval) {
 		return false
 	}
-	// Built-ins and client-created routines have neither a conversation creator nor a legacy source.
-	if task.OriginSessionID == "" && (task.CreatedBy != "" || task.SessionID != "") {
+	if task.Internal || task.PageID != "" || (task.CreatedBy != "" && task.CreatedBy != "assistant") {
 		return false
 	}
 	// The transcript read cannot hold this lock. Catch a round or watch wake that
@@ -1901,7 +1900,30 @@ func (s *Component) mainRoutineEdit(ctx context.Context, machine, self string, t
 		return false
 	}
 	h, ok := s.host.(mainRoutineEditor)
-	return ok && h.MainRoutineEditor(machine, self, task.OriginMachineID, task.OriginSessionID)
+	if !ok {
+		return false
+	}
+	former := func(m, id string) bool {
+		return m != "" && id != "" && h.MainRoutineEditor(machine, self, m, id)
+	}
+	if task.OriginMachineID != "" || task.OriginSessionID != "" {
+		return former(task.OriginMachineID, task.OriginSessionID)
+	}
+	// Before #51336, assistant routines could lack both source fields.
+	// Under the schedule lock, reject any conflicting or incomplete run origin.
+	for _, run := range s.sched.Runs {
+		if run.RefID != task.ID || (run.OriginMachineID == "" && run.OriginSessionID == "") ||
+			(run.OriginMachineID == machine && run.OriginSessionID == self) {
+			continue
+		}
+		if !former(run.OriginMachineID, run.OriginSessionID) {
+			return false
+		}
+	}
+	if task.SessionID != "" {
+		return former(task.MachineID, task.SessionID)
+	}
+	return h.MainRoutineEditor(machine, self, "", "")
 }
 
 // ToolScheduleRoutine adds a daily task from a conversation ("give me a morning briefing at 9 every day"), or changes one by id.
@@ -2189,7 +2211,12 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			return "", ErrTaskSelectionsOwner
 		}
 		if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, old, runOriginVerified) {
-			mainEdit = func(t Task) bool { return s.mainRoutineEdit(ctx, machine, self, t) }
+			// Recheck the original source at both commit points, including after the model lock.
+			mainEdit = func(t Task) bool {
+				return t.OriginMachineID == old.OriginMachineID && t.OriginSessionID == old.OriginSessionID &&
+					t.MachineID == old.MachineID && t.SessionID == old.SessionID && t.CreatedBy == old.CreatedBy &&
+					t.Internal == old.Internal && t.PageID == old.PageID && s.mainRoutineEdit(ctx, machine, self, t)
+			}
 			if a.TodoID != nil || !a.UserRequested || !ownerTurnClean || !spaceKnown || space != "" || !mainEdit(old) {
 				sc.Mu.Unlock()
 				return "", errRoutineEditor
@@ -2300,7 +2327,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", ErrTaskSelectionsOwner
 			}
 			if mainEdit != nil {
-				if !mainEdit(prev) || !sameTaskDefinition(prev, old) || prev.OriginMachineID != old.OriginMachineID || prev.OriginSessionID != old.OriginSessionID {
+				if !mainEdit(prev) || !sameTaskDefinition(prev, old) {
 					sc.Mu.Unlock()
 					return "", errRoutineEditor
 				}
