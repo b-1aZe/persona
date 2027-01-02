@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
@@ -101,20 +99,10 @@ func (s *listEntriesStore) ListAssistantEntries(_ context.Context, p proto.Assis
 	return s.h.page, s.h.listErr
 }
 
-type fakeEntriesHost struct {
-	st platform.Store
-}
-
-func (h *fakeEntriesHost) Handle(string, http.HandlerFunc)     {}
-func (h *fakeEntriesHost) Store() platform.Store               { return h.st }
-func (h *fakeEntriesHost) Logf(string, ...any)                 {}
-func (h *fakeEntriesHost) OwnerMachine(context.Context) string { return "" }
-func (h *fakeEntriesHost) Hub() ports.Hub                      { return nil }
-func (h *fakeEntriesHost) WithExtensionReader(ctx context.Context, _ string) context.Context {
-	return ctx
-}
-func (h *fakeEntriesHost) ExtensionHidesEntry(context.Context) func(proto.AssistantEntry) bool {
-	return func(proto.AssistantEntry) bool { return false }
+func newFakeEntriesComponent(h *fakeHost) *entries.Component {
+	base := &platformtest.FakeBase{}
+	base.SetStore(&listEntriesStore{MemStore: &platformtest.MemStore{}, h: h})
+	return entries.New(base)
 }
 
 type failingSettingsStore struct{ err error }
@@ -236,7 +224,7 @@ func (h *fakeHost) recordJournal(session, role, scene string, entries []proto.As
 }
 
 func (h *fakeHost) collaborators() Option {
-	entriesComp := entries.New(&fakeEntriesHost{st: &listEntriesStore{MemStore: &platformtest.MemStore{}, h: h}})
+	entriesComp := newFakeEntriesComponent(h)
 	return WithCollaborators(
 		func() *meetingbook.Port {
 			if h.guestErr != nil {

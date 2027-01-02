@@ -14,6 +14,7 @@ package entries
 import (
 	"context"
 	"net/http"
+	"reflect"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -21,35 +22,150 @@ import (
 )
 
 // Host is what the ledger's API takes from the rest of the assistant (docs/server/architecture.md "The assistant root
-// package"): the routes, the platform.Base methods it uses (Store, Logf), named here rather than embedding the whole
-// base, the owner's machine, the hub, the reading extension's context and its filter. The root's entries.go
-// implements it.
+// package"): the shared platform base and HTTP route mux. The root *Service satisfies Host directly; owner-machine,
+// hub, and extension-access callbacks are wired at construction time via Options.
 type Host interface {
-	// Handle binds an HTTP route on the assistant's mux.
-	Handle(pattern string, fn http.HandlerFunc)
-	// Store is the assistant's durable state; nil when it runs without a database (platform.Base's).
-	Store() platform.Store
-	// Logf writes to the assistant's log (platform.Base's).
-	Logf(format string, args ...any)
+	platform.Base
+	platform.Routes
+}
 
-	// OwnerMachine is the id of the owner's machine as the settings name it; "" when they name none.
-	OwnerMachine(ctx context.Context) string
-	// Hub is the hub the assistant reports to, as it is now.
-	Hub() ports.Hub
-	// WithExtensionReader is ctx naming ext as the extension that reads.
-	WithExtensionReader(ctx context.Context, ext string) context.Context
-	// ExtensionHidesEntry is the filter of one listing for the extension ctx names (none: a third party's with no
-	// grant): true for an entry its trust and category grants keep from it. It reads the grant when it is made and
-	// each origin space's track use once, at the first entry from that space.
-	ExtensionHidesEntry(ctx context.Context) func(proto.AssistantEntry) bool
+// Option configures construction-time collaborators on a Component.
+type Option func(*Component)
+
+// WithOwnerMachine wires the owner-machine lookup callback used by local co-location proofs.
+// Omitting it or passing a nil callback fails closed: ownerMachine returns "" so personal reads are denied.
+func WithOwnerMachine(fn func(ctx context.Context) string) Option {
+	return func(c *Component) {
+		c.ownerMachineFn = fn
+	}
+}
+
+// WithHub wires the live hub lookup callback used for live read-grant checks and change notifications.
+// Omitting it or passing a nil callback (or returning a nil/typed-nil Hub) fails closed: hub returns nil.
+func WithHub(fn func() ports.Hub) Option {
+	return func(c *Component) {
+		c.hubFn = fn
+	}
+}
+
+// WithExtensionAccess wires the reading-extension context decorator and per-listing entry-hiding filter factory.
+// Omitting it or passing nil callbacks fails closed: withExtensionReader returns ctx unchanged (or context.Background()
+// if ctx is nil), and extensionHidesEntry returns a filter that hides every entry.
+func WithExtensionAccess(
+	withExtensionReader func(ctx context.Context, ext string) context.Context,
+	extensionHidesEntry func(ctx context.Context) func(proto.AssistantEntry) bool,
+) Option {
+	return func(c *Component) {
+		c.withExtensionReaderFn = withExtensionReader
+		c.extensionHidesEntryFn = extensionHidesEntry
+	}
 }
 
 // Component is the ledger's API on its Host.
 type Component struct {
 	host Host
 	// dial reaches the node on this machine through the same user's socket; nil is nodeclient.DialInterruptible.
-	dial func(context.Context, any) ([]byte, error)
+	dial                  func(context.Context, any) ([]byte, error)
+	ownerMachineFn        func(ctx context.Context) string
+	hubFn                 func() ports.Hub
+	withExtensionReaderFn func(ctx context.Context, ext string) context.Context
+	extensionHidesEntryFn func(ctx context.Context) func(proto.AssistantEntry) bool
 }
 
 // New is the ledger's API on h.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...Option) *Component {
+	if isNilValue(h) {
+		h = nil
+	}
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func (c *Component) readyHost() Host {
+	if c == nil || isNilValue(c.host) {
+		return nil
+	}
+	return c.host
+}
+
+func (c *Component) store() platform.Store {
+	h := c.readyHost()
+	if h == nil {
+		return nil
+	}
+	return h.Store()
+}
+
+func (c *Component) logf(format string, args ...any) {
+	if h := c.readyHost(); h != nil {
+		h.Logf(format, args...)
+	}
+}
+
+func (c *Component) handle(pattern string, fn http.HandlerFunc) {
+	if h := c.readyHost(); h != nil {
+		h.Handle(pattern, fn)
+	}
+}
+
+func (c *Component) ownerMachine(ctx context.Context) string {
+	if c == nil || c.ownerMachineFn == nil {
+		return ""
+	}
+	return c.ownerMachineFn(ctx)
+}
+
+func (c *Component) hub() ports.Hub {
+	if c == nil || c.hubFn == nil {
+		return nil
+	}
+	h := c.hubFn()
+	if isNilValue(h) {
+		return nil
+	}
+	return h
+}
+
+func (c *Component) withExtensionReader(ctx context.Context, ext string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c == nil || c.withExtensionReaderFn == nil {
+		return ctx
+	}
+	if next := c.withExtensionReaderFn(ctx, ext); next != nil {
+		return next
+	}
+	return ctx
+}
+
+func hideAllEntries(proto.AssistantEntry) bool { return true }
+
+func (c *Component) extensionHidesEntry(ctx context.Context) func(proto.AssistantEntry) bool {
+	if c == nil || c.extensionHidesEntryFn == nil {
+		return hideAllEntries
+	}
+	hides := c.extensionHidesEntryFn(ctx)
+	if hides == nil {
+		return hideAllEntries
+	}
+	return hides
+}

@@ -29,14 +29,17 @@ type Ledger interface {
 
 // DB is the store's ledger; nil without the manager database.
 func (c *Component) DB() Ledger {
-	st, _ := c.host.Store().(Ledger)
+	st, _ := c.store().(Ledger)
 	return st
 }
 
 // localEntriesReader proves physical co-location through the same-user node
 // socket. An old/offline node or an unknown owner machine never grants access.
 func (c *Component) localEntriesReader(ctx context.Context) bool {
-	owner := c.host.OwnerMachine(ctx)
+	if c == nil {
+		return false
+	}
+	owner := c.ownerMachine(ctx)
 	if owner == "" {
 		return false
 	}
@@ -78,7 +81,7 @@ func (c *Component) listEntriesForExtension(ctx context.Context, p proto.Assista
 	if st == nil {
 		return proto.AssistantEntriesResult{}, errors.New("entries require the manager database")
 	}
-	hides := c.host.ExtensionHidesEntry(ctx)
+	hides := c.extensionHidesEntry(ctx)
 	out := proto.AssistantEntriesResult{Entries: []proto.AssistantEntry{}, After: p.After}
 	batch := p
 	batch.Limit = min(max(p.Limit+1, 51), 200)
@@ -116,7 +119,7 @@ func (c *Component) ExtensionEntries(ctx context.Context, p assistantwire.Assist
 		return assistantwire.AssistantEntriesResult{}, err
 	}
 	if extID := assistantwire.EntriesReader(ctx); extID != "" {
-		ctx = c.host.WithExtensionReader(ctx, extID)
+		ctx = c.withExtensionReader(ctx, extID)
 	}
 	return c.listEntriesForExtension(ctx, p, personal)
 }
@@ -137,7 +140,7 @@ func (c *Component) MemoryDeliveries(ctx context.Context, raw json.RawMessage) (
 		data, _ := json.Marshal(map[string]string{"scope": extwire.ScopeAssistantEntriesRead})
 		return proto.AssistantMemoryDeliveriesResult{}, &rpc.Error{Code: "permission_denied", Message: method + ": requires assistant.entries.read", Data: data}
 	}
-	st, ok := c.host.Store().(memoryapp.DeliveryStore)
+	st, ok := c.store().(memoryapp.DeliveryStore)
 	if !ok {
 		return proto.AssistantMemoryDeliveriesResult{}, errors.New("memory delivery journal requires the manager database")
 	}
@@ -147,9 +150,9 @@ func (c *Component) MemoryDeliveries(ctx context.Context, raw json.RawMessage) (
 // Routes binds the ledger's routes: GET /api/v1/assistant/entries (with behavior_after, the behavior events) and POST
 // /api/v1/assistant/entries/{id}/wrong.
 func (c *Component) Routes() {
-	c.host.Handle("GET /api/v1/assistant/entries", func(w http.ResponseWriter, r *http.Request) {
+	c.handle("GET /api/v1/assistant/entries", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("behavior_after") {
-			behaviorevents.New(func() any { return c.host.Store() }, c.host.Logf).BehaviorEvents(w, r)
+			behaviorevents.New(func() any { return c.store() }, c.logf).BehaviorEvents(w, r)
 			return
 		}
 		p, err := entriesQuery(r)
@@ -168,7 +171,7 @@ func (c *Component) Routes() {
 				return
 			}
 			personal := granted || c.localEntriesReader(r.Context())
-			out, err = c.listEntriesForExtension(c.host.WithExtensionReader(r.Context(), extID), p, personal)
+			out, err = c.listEntriesForExtension(c.withExtensionReader(r.Context(), extID), p, personal)
 		} else {
 			out, err = c.List(r.Context(), p, true)
 		}
@@ -178,7 +181,7 @@ func (c *Component) Routes() {
 		}
 		apierr.WriteJSON(w, out)
 	})
-	c.host.Handle("POST /api/v1/assistant/entries/{id}/wrong", func(w http.ResponseWriter, r *http.Request) {
+	c.handle("POST /api/v1/assistant/entries/{id}/wrong", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("only the owner can mark an entry wrong"))
 			return
@@ -257,9 +260,9 @@ func (c *Component) markEntryWrong(ctx context.Context, id string) (proto.Assist
 	if err != nil {
 		return e, err
 	}
-	if publisher, ok := c.host.Hub().(eventPublisher); ok {
+	if publisher, ok := c.hub().(eventPublisher); ok {
 		if err := publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, assistantwire.AssistantEntriesChanged{ID: id, RecordID: string(e.ID), Status: "wrong", Personal: e.Scope.Personal}); err != nil {
-			c.host.Logf("entries: change notification could not be delivered")
+			c.logf("entries: change notification could not be delivered")
 		}
 	}
 	return e, nil
@@ -278,7 +281,7 @@ func (c *Component) ReadAccess(id string) (bool, bool) {
 	if id == "" {
 		return false, false
 	}
-	if a, ok := c.host.Hub().(readAuthorizer); ok {
+	if a, ok := c.hub().(readAuthorizer); ok {
 		return a.EntriesReadAccess(id)
 	}
 	return false, false

@@ -35,7 +35,7 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				st := &ledgerStore{MemStore: &platformtest.MemStore{}}
 				h := &fakeHost{store: st, owner: "box"}
-				entriesComp := entries.New(&fakeEntriesHost{st: &listEntriesStore{MemStore: &platformtest.MemStore{}, h: h}})
+				entriesComp := newFakeEntriesComponent(h)
 				c := New(h, WithCollaborators(tc.guests, func() *entries.Component { return entriesComp }, nil, nil, nil, nil, nil))
 
 				guest, err := c.isGuest(ctx, "box", "conv-main")

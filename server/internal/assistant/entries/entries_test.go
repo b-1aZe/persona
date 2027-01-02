@@ -166,8 +166,8 @@ type silentHub struct{ ports.Hub }
 // readerKey is the context key the fake Host's WithExtensionReader sets.
 type readerKey struct{}
 
-// fakeHost is the ledger API's Host: a FakeBase for the store, the log and the routes, the owner's machine, the hub,
-// and a filter that hides the entries hidden names, recording the readers it was handed and each filter's questions.
+// fakeHost is the ledger API's test host: a FakeBase for the store, log, and routes, plus mutable collaborator state
+// wired into Component via construction-time Options.
 type fakeHost struct {
 	*platformtest.FakeBase
 	owner   string
@@ -177,20 +177,25 @@ type fakeHost struct {
 	filters [][]string // for each filter made: the reader its context named, then each entry it was asked about
 }
 
-func (h *fakeHost) OwnerMachine(context.Context) string { return h.owner }
-func (h *fakeHost) Hub() ports.Hub                      { return h.hub }
-func (h *fakeHost) WithExtensionReader(ctx context.Context, ext string) context.Context {
-	h.readers = append(h.readers, ext)
-	return context.WithValue(ctx, readerKey{}, ext)
-}
-
-func (h *fakeHost) ExtensionHidesEntry(ctx context.Context) func(proto.AssistantEntry) bool {
-	reader, _ := ctx.Value(readerKey{}).(string)
-	h.filters = append(h.filters, []string{reader})
-	i := len(h.filters) - 1
-	return func(e proto.AssistantEntry) bool {
-		h.filters[i] = append(h.filters[i], string(e.ID))
-		return h.hidden[e.ID]
+func (h *fakeHost) options() []Option {
+	return []Option{
+		WithOwnerMachine(func(context.Context) string { return h.owner }),
+		WithHub(func() ports.Hub { return h.hub }),
+		WithExtensionAccess(
+			func(ctx context.Context, ext string) context.Context {
+				h.readers = append(h.readers, ext)
+				return context.WithValue(ctx, readerKey{}, ext)
+			},
+			func(ctx context.Context) func(proto.AssistantEntry) bool {
+				reader, _ := ctx.Value(readerKey{}).(string)
+				h.filters = append(h.filters, []string{reader})
+				i := len(h.filters) - 1
+				return func(e proto.AssistantEntry) bool {
+					h.filters[i] = append(h.filters[i], string(e.ID))
+					return h.hidden[e.ID]
+				}
+			},
+		),
 	}
 }
 
@@ -227,7 +232,7 @@ func newRig(t *testing.T, entries ...proto.AssistantEntry) *rig {
 	base.SetStore(store)
 	hub := &fakeHub{reader: "example-reader"}
 	host := &fakeHost{FakeBase: base, owner: "computer-example", hub: hub, hidden: map[proto.AssistantEntryID]bool{}}
-	r := &rig{c: New(host), host: host, store: store, hub: hub, node: &dialer{err: errors.New("no node in this test")}, mux: http.NewServeMux()}
+	r := &rig{c: New(host, host.options()...), host: host, store: store, hub: hub, node: &dialer{err: errors.New("no node in this test")}, mux: http.NewServeMux()}
 	r.c.dial = r.node.dial
 	r.c.Routes()
 	for _, pattern := range base.Patterns() {

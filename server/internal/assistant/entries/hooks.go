@@ -11,5 +11,8 @@ import "context"
 // SetNodeDialForTest makes the same-machine proof reach the node through dial instead of the same user's socket; nil
 // goes back to the socket. The root's ledger tests answer the node's ping with it (entries_test.go).
 func (c *Component) SetNodeDialForTest(dial func(context.Context, any) ([]byte, error)) {
+	if c == nil {
+		return
+	}
 	c.dial = dial
 }
