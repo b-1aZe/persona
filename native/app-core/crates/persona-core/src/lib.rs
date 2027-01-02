@@ -93,6 +93,8 @@ pub mod navigation;
 pub mod needs_you;
 #[cfg(feature = "lookup-background-presets")]
 pub mod onboard_presets;
+#[cfg(feature = "preview-settings-org")]
+pub mod organization_state;
 #[cfg(feature = "chat-replay")]
 pub mod passed_up_cards;
 #[cfg(feature = "lookup-background-presets")]
@@ -109,6 +111,8 @@ pub mod port_halfclose;
 pub mod pref_scope;
 #[cfg(feature = "handoff-replay")]
 pub mod preview_handoff;
+#[cfg(feature = "preview-settings-org")]
+pub mod preview_rtc;
 pub mod prompt_cache;
 pub mod provider_import_link;
 #[cfg(feature = "task-review-replay")]
@@ -128,6 +132,8 @@ pub mod screen_video;
 pub mod session_info;
 #[cfg(feature = "session-search")]
 pub mod session_search;
+#[cfg(feature = "preview-settings-org")]
+pub mod settings_meta;
 pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;

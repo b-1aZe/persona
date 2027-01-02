@@ -240,6 +240,13 @@ PersonaCoreBytes persona_core_project_task_repositories(const uint8_t *input, si
 PersonaCoreBytes persona_core_project_question_review(const uint8_t *input, size_t length);
 // {running, sending, caps, assistant, carries_policy} -> joined policy texts and the rotation decision.
 PersonaCoreBytes persona_core_project_runtime_policy_rotation(const uint8_t *input, size_t length);
+// Offline replay only, 512 KiB per request. Protocol errors are JSON results, not empty bytes.
+// {operation, input}: preview validation, timeline, frame encode/decode, negotiation or machine flag.
+PersonaCoreBytes persona_core_project_preview_rtc(const uint8_t *input, size_t length);
+// {operation, input}: compare, fingerprint or legacy_setting. A skipped comparison returns JSON null.
+PersonaCoreBytes persona_core_project_settings_meta(const uint8_t *input, size_t length);
+// Supplied session facts -> {state, activity, availability}; state may be null.
+PersonaCoreBytes persona_core_project_organization_state(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

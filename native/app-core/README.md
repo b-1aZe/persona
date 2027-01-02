@@ -154,6 +154,7 @@ emulator results never fill the physical-device column.
 | `preview_handoff` / `plan_continuation` / `persona_cards` | [36 offers](../../spec/fixtures/preview-handoff/README.md), [37 plan pages](../../spec/fixtures/plan-continuation/README.md), [four card lists](../../spec/fixtures/persona-cards/README.md) and bounded checks | All 77 under CheckJNI, host/debug only | All 77, independent C11 client | | All 77 through the helper and explicitly registered hooks | Linux Node-API replay and OHOS declaration checks | Offline only (#53351) | No device run |
 | `port_halfclose` / `handoff_todo_sync` / `plan_snapshot` | [20 controls and 5 sequences](../../spec/fixtures/port-halfclose/README.md), [11 proofs](../../spec/fixtures/handoff-todo-sync/README.md), [7 streams](../../spec/fixtures/plan-snapshot/README.md) and bounded properties | All 43 under CheckJNI, test declarations only | All 43, independent C11 client | | All 43 through the helper and optional hooks | Generated callbacks on Linux via Node-API, not a device | Offline replay only (#53398) | No device run |
 | `task_repositories` / `question_review` / `runtime_policy_rotation` | [15 link cases and preparation contract](../../spec/fixtures/task-repositories/README.md), [8 review clicks](../../spec/fixtures/question-review/README.md), [9 rotations](../../spec/fixtures/runtime-policy-rotation/cases.json) and bounded checks | All under CheckJNI, test declarations only | All through an independent C11 client | | All through the helper and optional hooks | Linux Node-API callbacks and OHOS declaration checks | Offline only (#53470) | No device run |
+| `preview_rtc` / `settings_meta` / `organization_state` | [57 protocol cases](../../spec/fixtures/preview-rtc/README.md), [8 catalog comparisons](../../spec/fixtures/settings-meta/cases.json), [14 state mappings](../../spec/fixtures/organization-snapshot/state-mapping.json) and bounded properties | All 79 under CheckJNI, host/debug only | All 79, independent C11 client | | All 79 through the helper and optional hooks | Linux Node-API callbacks and OHOS declaration checks | Offline only (#53642) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1504,6 +1505,57 @@ The [offline differential](tests/task_review_differential.mjs) loads the Web rea
 with the click driver from the Go fixture test, checks the resulting wire payloads with Go and runs the companion's
 `rotationNeeded` with its real fingerprint function. It does not launch the app, contact a provider or require a device.
 
+## Preview RTC, settings drift and organization state (#53642)
+
+For native maintainers checking existing contracts off the UI thread. `preview-settings-org` enables these
+readers on C11, host JNI and HarmonyOS, not Android Release. Each input is at most 512 KiB of UTF-8. A malformed
+request returns empty C bytes, an empty JNI string or a NAPI error. The optional ArkTS hooks fall back once on an
+absent or throwing callback or a rejected decode. JSON `null` is a result, not a refusal. No production reader changes.
+
+`preview_rtc` takes `{operation, input}`. This models the wire protocol, not a peer, device authorization or dispatch.
+
+- `signaling` validates one envelope, including the hub's 64 KiB body limit. `datachannel` validates `{channel, payload}`.
+  Both return `{valid}` or `{valid: false, error}`. The Go wire widths and UTF-8 byte bounds apply, including candidate
+  attributes; a Web caller must use safe integers. Future fields do not select a known kind. Binding errors never
+  echo the session or tab.
+- `encode` takes the same event as `datachannel` and returns `{channel, frame_hex}`. `decode` takes that pair and
+  returns `{payload}`. Invalid messages return the validation error. Frames retain the event's JSON bytes after a
+  six-byte version, tag and big-endian length header. The 65536-byte limit includes the header for binary, but not
+  for text. Hex is only the host envelope. The Rust byte API accepts the original text or binary message.
+- `fsm` takes `{capable, timeout_ms?, steps}`. Supply `op`, `at_ms` and, for signals, `epoch`, `generation` and any
+  `degrade_reason`. The result includes `initial` and every step's `from`, `state`, `reason`, `accepted`, `changed`
+  and last accepted pair. The first offer or answer starts the window. Time never moves backwards. A timeout may
+  occur even on a rejected signal. A fresh pair cannot reopen a closed or degraded transport.
+- `rolling_upgrade` takes `hub_supports_rtc`, `node_capabilities`, `signal_route` and `signal`; it predicts transport,
+  fallback, routing, legacy preview support, status and node calls. `machine_projection` takes `node_protocol`,
+  `node_capabilities`, `module_features` and the owning `required_feature` supplied by the composition root. A
+  manager without a modules marker has no switch veto. A false `preview_webrtc` is omitted from `wire`.
+
+`settings_meta` takes `{operation, input}`. `compare` takes `{enabled, catalog: {schema, entries}, client?: {schema,
+keys}}`. Compare key/default pairs, not effective values or wording. Both lists use schema 1 and unique nonempty keys.
+Return the catalog hash and only nonempty sorted drift lists. A disabled sidecar or absent client returns `null`.
+`fingerprint` takes `{schema, keys}` and hashes the schema line followed by tab-separated key/default lines in key
+order, with a final newline. `legacy_setting` round-trips the old setting without adding an empty category.
+
+`organization_state` takes the [state mapping inputs](../../spec/fixtures/organization-snapshot/state-mapping.json)
+and returns `{state, activity, availability}`. The caller supplies freshness. A current owner decision survives
+a disconnect, but a supervisor wait alone is not a decision. A stopped session and an unavailable machine differ.
+With no session facts, `subagent_running` supplies the optional subagent state; no session or subagent means unknown.
+An unrecognized nonempty unified state is unknown. Only an absent or empty unified state uses Go's legacy
+`ShownState` fallback, where an unrecognized raw host status alone is idle.
+These results do not replace the server's owner-only tree or compute freshness on the client.
+
+The [manifest](tests/preview_settings_org_manifest.json) pins all seven case lists. The [differential](tests/preview_settings_org_differential.mjs)
+uses the real [Go peer and hub](tests/preview_rtc_go_test.go), [manager and merged catalog](tests/settings_org_go_test.go)
+through temporary Go test overlays, plus the Web preview reader. The host fixtures use the two fingerprint keys;
+the differential also covers the complete Go catalog. Run from `native/app-core` with cached Go dependencies and Node 24:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/preview_settings_org_differential.mjs
+bash tests/snapshot_napi.sh
+```
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -2093,6 +2145,8 @@ and `persona_core_project_persona_cards` for four pending-card lists,
 for 11 missing-row decisions and `persona_core_project_plan_snapshot` for seven streams,
 `persona_core_project_task_repositories` for 15 link batches and the preparation contract,
 `persona_core_project_question_review` for eight clicks and `persona_core_project_runtime_policy_rotation` for nine decisions,
+`persona_core_project_preview_rtc` for 57 protocol cases, `persona_core_project_settings_meta` for eight comparisons,
+the fingerprint and legacy setting, and `persona_core_project_organization_state` for 14 availability mappings,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,

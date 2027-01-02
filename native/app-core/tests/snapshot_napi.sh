@@ -39,4 +39,5 @@ PERSONA_CORE_HOST_REPLAY="${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/host_r
     ../../harmony/tests/core-host/lookup-background-presets.test.mjs \
     ../../harmony/tests/core-host/handoff.test.mjs \
     ../../harmony/tests/core-host/halfclose-handoff-plan.test.mjs \
-    ../../harmony/tests/core-host/task-review.test.mjs
+    ../../harmony/tests/core-host/task-review.test.mjs \
+    ../../harmony/tests/core-host/preview-settings-org.test.mjs

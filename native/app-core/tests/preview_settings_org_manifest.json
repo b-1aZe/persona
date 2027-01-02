@@ -1,0 +1,97 @@
+{
+  "preview_rtc": {
+    "signaling": [
+      "offer_initial",
+      "answer_followup",
+      "trickle_candidate",
+      "degrade_capability_absent",
+      "degrade_ice_timeout",
+      "future_additive_field_ignored",
+      "wrong_version",
+      "missing_session",
+      "missing_tab",
+      "invalid_session_character",
+      "zero_epoch",
+      "zero_generation",
+      "unknown_kind",
+      "offer_without_sdp",
+      "candidate_without_candidate",
+      "degrade_unknown_reason"
+    ],
+    "fsm": [
+      "negotiate_connected_degrade_close",
+      "ice_timeout_bounded",
+      "capability_absent_falls_back",
+      "stale_generation_and_epoch_rejected",
+      "unknown_degrade_reason_normalizes_to_error"
+    ],
+    "datachannel": [
+      "mouse_down",
+      "mouse_move",
+      "wheel",
+      "key_down",
+      "key_up",
+      "text_paste",
+      "cmd_select_all",
+      "nav_url",
+      "reload",
+      "back",
+      "forward",
+      "select_choose",
+      "select_close",
+      "dialog_accept",
+      "resize",
+      "degrade_error",
+      "heartbeat",
+      "unknown_kind",
+      "unknown_mouse_type",
+      "unknown_mouse_button",
+      "empty_text",
+      "unknown_cmd",
+      "nav_control_character",
+      "select_choose_missing_index",
+      "select_choose_negative_index",
+      "select_close_zero_id",
+      "resize_zero_width",
+      "degrade_unknown_reason",
+      "heartbeat_as_mouse_channel"
+    ],
+    "rolling_upgrade": [
+      "new_hub_old_node",
+      "new_hub_very_old_node_without_preview",
+      "old_hub_new_node",
+      "new_hub_new_node"
+    ],
+    "machine_projection": [
+      "legacy_manager_without_modules_marker",
+      "module_off_withdraws_preview_webrtc",
+      "module_on_projects_preview_webrtc"
+    ]
+  },
+  "settings_meta": [
+    "complete catalog",
+    "same entries in reverse order",
+    "two missing keys",
+    "two extra keys",
+    "default changed",
+    "key reported without its default",
+    "legacy client",
+    "sidecar not enabled"
+  ],
+  "organization_state": [
+    "live_working",
+    "background_waiting",
+    "open_interaction",
+    "awaits_reply",
+    "unread",
+    "idle",
+    "planned",
+    "session_offline",
+    "interrupted",
+    "host_unknown",
+    "machine_offline",
+    "stale_last_known",
+    "durable_decision_offline",
+    "supervisor_wait_not_owner"
+  ]
+}

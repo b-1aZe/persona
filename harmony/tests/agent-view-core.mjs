@@ -303,6 +303,18 @@ export function hostRuntimePolicyRotation(input) {
   return project(12, 'runtime_policy_rotation', input);
 }
 
+export function hostPreviewRtc(input) {
+  return project(12, 'preview_rtc', input);
+}
+
+export function hostSettingsMeta(input) {
+  return project(12, 'settings_meta', input);
+}
+
+export function hostOrganizationState(input) {
+  return project(12, 'organization_state', input);
+}
+
 export function hostFileTypes(head) {
   if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
   return send(16, head);

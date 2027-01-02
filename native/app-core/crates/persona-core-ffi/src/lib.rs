@@ -588,11 +588,7 @@ pub unsafe extern "C" fn persona_core_project_card_actions(input: *const u8, len
 }
 
 #[cfg(not(feature = "release-android"))]
-unsafe fn replay_json(
-    input: *const u8,
-    length: usize,
-    project: fn(&str) -> Result<String, &'static str>,
-) -> PersonaCoreBytes {
+unsafe fn replay_json<E>(input: *const u8, length: usize, project: fn(&str) -> Result<String, E>) -> PersonaCoreBytes {
     catch_unwind(AssertUnwindSafe(|| {
         let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
         Some(PersonaCoreBytes::from_vec(project(json).ok()?.into_bytes()))
@@ -953,6 +949,16 @@ export_replay!(persona_core_project_question_review, question_review, REPLAY_LIM
 export_replay!(
     persona_core_project_runtime_policy_rotation,
     runtime_policy_rotation,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "preview-settings-org")]
+export_replay!(persona_core_project_preview_rtc, preview_rtc, REPLAY_LIMIT);
+#[cfg(feature = "preview-settings-org")]
+export_replay!(persona_core_project_settings_meta, settings_meta, REPLAY_LIMIT);
+#[cfg(feature = "preview-settings-org")]
+export_replay!(
+    persona_core_project_organization_state,
+    organization_state,
     REPLAY_LIMIT
 );
 

@@ -866,6 +866,14 @@ frame one microsecond beyond it: only the Web reader includes that frame in the 
 257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
 Keep those distinctions separate from agreement on the original fixtures.
 
+## Compare both encoders at the same boundary (#53642)
+
+The preview node omits zero values and unknown fields when it marshals a typed event. The browser preserves
+explicit zeros and extensions, but drops object properties whose value is `undefined`. Compare the client frame
+with the browser's encoded bytes, then decode both the node and browser frames independently. A self-round-trip
+alone misses a wrong tag shared by the encoder and decoder. For timeouts, include a stale signal exactly at the
+deadline: time advances before the pair is rejected, so a rejected step can still change the state.
+
 ## Compare draft previews and manager writes separately (#53470)
 
 A custom URL can be pending on the Web but needs a resolved source when saved. A container alias can be

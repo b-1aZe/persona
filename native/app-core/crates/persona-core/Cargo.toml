@@ -8,8 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "screen-tiers", "meeting-echo", "status-replay", "snapshot-replay", "lookup-background-presets", "handoff-replay", "halfclose-handoff-plan", "task-review-replay"]
+default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "screen-tiers", "meeting-echo", "status-replay", "snapshot-replay", "lookup-background-presets", "handoff-replay", "halfclose-handoff-plan", "task-review-replay", "preview-settings-org"]
 halfclose-handoff-plan = ["dep:regex-lite"]
+preview-settings-org = ["frame-replay"]
 task-review-replay = []
 lookup-background-presets = ["dep:regex-lite"]
 handoff-replay = ["link-routing"]
@@ -37,6 +38,10 @@ required-features = ["screen-tiers"]
 [[test]]
 name = "handoff_replay"
 required-features = ["handoff-replay"]
+
+[[test]]
+name = "preview_settings_org"
+required-features = ["preview-settings-org"]
 
 [[test]]
 name = "task_review_replay"

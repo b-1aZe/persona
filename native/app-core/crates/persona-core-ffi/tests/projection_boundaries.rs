@@ -568,6 +568,32 @@ fn repository_errors_and_disabled_actions_are_not_binding_failures() {
     );
 }
 
+#[cfg(all(feature = "preview-settings-org", not(feature = "release-android")))]
+#[test]
+fn c_abi_rejections_and_unknown_states_are_not_skipped_reports() {
+    use persona_core::{
+        persona_core_project_organization_state as state, persona_core_project_preview_rtc as rtc,
+        persona_core_project_settings_meta as settings,
+    };
+    use serde_json::json;
+    for f in [rtc, settings, state] {
+        assert_replay_refuses_malformed(f);
+        assert!(call(f, b"{}").is_none());
+    }
+    assert_eq!(
+        project(rtc, &json!({"operation":"signaling","input":{"version":2}})),
+        json!({"valid":false,"error":"unsupported signaling version 2"})
+    );
+    let mut comparison = json!({"operation":"compare","input":{"catalog":{"schema":1,"entries":[]},"enabled":true}});
+    assert_eq!(project(settings, &comparison), Value::Null);
+    comparison["input"]["client"] = json!({"schema":2,"keys":[]});
+    assert!(call(settings, comparison.to_string().as_bytes()).is_none());
+    assert_eq!(
+        project(state, &json!({"machine_status":"stale","session_state":"working"})),
+        json!({"state":null,"activity":"","availability":"stale"})
+    );
+}
+
 #[cfg(all(feature = "frame-replay", not(feature = "release-android")))]
 #[test]
 fn c_abi_lock_and_frame_replays_preserve_nulls_and_unsigned_numbers() {

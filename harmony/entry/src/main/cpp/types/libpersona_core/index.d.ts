@@ -86,6 +86,9 @@ export interface PersonaCoreNative {
   coreProjectTaskRepositories(input: string): string;
   coreProjectQuestionReview(input: string): string;
   coreProjectRuntimePolicyRotation(input: string): string;
+  coreProjectPreviewRtc(input: string): string;
+  coreProjectSettingsMeta(input: string): string;
+  coreProjectOrganizationState(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;

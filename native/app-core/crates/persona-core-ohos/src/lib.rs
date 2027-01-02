@@ -464,6 +464,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_preview_rtc(input: String) -> Result<String> {
+        persona_core::preview_rtc::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_settings_meta(input: String) -> Result<String> {
+        persona_core::settings_meta::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_organization_state(input: String) -> Result<String> {
+        persona_core::organization_state::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

@@ -532,11 +532,7 @@ fn replay_failure_keeps_the_empty_string_sentinel() {
 }
 
 #[cfg(not(feature = "release-android"))]
-fn replay_json<'a>(
-    env: JNIEnv<'a>,
-    input: JString<'a>,
-    project: fn(&str) -> Result<String, &'static str>,
-) -> JString<'a> {
+fn replay_json<'a, E>(env: JNIEnv<'a>, input: JString<'a>, project: fn(&str) -> Result<String, E>) -> JString<'a> {
     replay_string(env, |env| {
         if input.is_null() {
             return None;
@@ -895,6 +891,18 @@ export_replay!(
 export_replay!(
     Java_persona_core_rustcore_NativeTaskReviewReplay_projectRuntimePolicyRotation,
     runtime_policy_rotation
+);
+#[cfg(feature = "preview-settings-org")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectPreviewRtc, preview_rtc);
+#[cfg(feature = "preview-settings-org")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectSettingsMeta,
+    settings_meta
+);
+#[cfg(feature = "preview-settings-org")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectOrganizationState,
+    organization_state
 );
 
 #[cfg(not(feature = "release-android"))]

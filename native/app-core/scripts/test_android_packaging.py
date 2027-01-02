@@ -46,6 +46,7 @@ class AndroidPackageReportTests(unittest.TestCase):
                     self.assertNotIn('handoff-replay', features, target)
                     self.assertNotIn('halfclose-handoff-plan', features, target)
                     self.assertNotIn('task-review-replay', features, target)
+                    self.assertNotIn('preview-settings-org', features, target)
 
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -183,6 +184,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeTaskReviewReplay_projectQuestionReview', 'persona_core_project_question_review',
                                'Java_persona_core_rustcore_NativeTaskReviewReplay_projectRuntimePolicyRotation',
                                'persona_core_project_runtime_policy_rotation',
+                               'Java_persona_core_rustcore_NativeBridge_projectPreviewRtc', 'persona_core_project_preview_rtc',
+                               'Java_persona_core_rustcore_NativeBridge_projectSettingsMeta', 'persona_core_project_settings_meta',
+                               'Java_persona_core_rustcore_NativeBridge_projectOrganizationState', 'persona_core_project_organization_state',
                                'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
                                'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',

@@ -556,6 +556,13 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "runtime_policy_rotation" => {
             return persona_core::runtime_policy_rotation::project_json(frame.input.get()).map_err(str::to_owned);
         }
+        "preview_rtc" => {
+            return persona_core::preview_rtc::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "settings_meta" => return persona_core::settings_meta::project_json(frame.input.get()),
+        "organization_state" => {
+            return persona_core::organization_state::project_json(frame.input.get()).map_err(str::to_owned);
+        }
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

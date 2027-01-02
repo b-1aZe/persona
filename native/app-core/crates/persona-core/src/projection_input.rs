@@ -291,7 +291,7 @@ pub(super) fn go_timestamp(raw: &str) -> Option<(Time, String)> {
 
 // Go decodes explicit null as the field's zero value on these fresh records.
 // Non-null values still have to match the field type, including numeric fields.
-#[cfg(feature = "snapshot-replay")]
+#[cfg(any(feature = "snapshot-replay", feature = "preview-settings-org"))]
 pub(super) fn nullable<'de, T: Deserialize<'de> + Default, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }

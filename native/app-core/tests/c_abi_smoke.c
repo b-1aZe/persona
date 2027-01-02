@@ -5140,7 +5140,7 @@ static void check_halfclose_handoff_plan(const char *fixtures, const char *manif
 }
 
 /* Takes ownership of input. The independently sourced result stays outside the request. */
-static JValue *repository_request(const char *operation, JValue *input) {
+static JValue *operation_request(const char *operation, JValue *input) {
     JValue *request = jnew(J_OBJECT);
     if (!jset(request, "input", input) || !jset(request, "operation", jstring(operation))) {
         jfree(request);
@@ -5150,7 +5150,7 @@ static JValue *repository_request(const char *operation, JValue *input) {
 }
 
 static void repository_contract_case(const char *operation, JValue *input, JValue *expected) {
-    JValue *request = repository_request(operation, input);
+    JValue *request = operation_request(operation, input);
     JValue *actual = project_case(persona_core_project_task_repositories, request);
     if (!actual || !expected || !jequal(actual, expected)) fail("task_repositories", operation, "contract differs");
     jfree(actual);
@@ -5249,7 +5249,7 @@ static void check_task_review(const char *fixtures, const char *manifest_path) {
             if (project == persona_core_project_task_repositories) {
                 const char *const keys[] = {"provider", "repository_url", "links", NULL};
                 int valid = 0;
-                request = repository_request("links", pick_fields(row, keys));
+                request = operation_request("links", pick_fields(row, keys));
                 want = jnew(J_OBJECT);
                 if (!jbool(jget(row, "valid"), &valid) || !jset(want, "valid", jbool_value(valid)) ||
                     !jset(want, valid ? "links" : "error", jclone(jget(row, valid ? "expected" : "error"))))
@@ -5289,8 +5289,244 @@ static void check_task_review(const char *fixtures, const char *manifest_path) {
     jfree(manifest);
 }
 
+/* The preview step fixtures interleave inputs and expectations. Only send inputs. */
+static JValue *rtc_timeline(const JValue *row, JValue **want) {
+    const char *const config[] = {"capable", "timeout_ms", NULL};
+    const char *const fields[] = {"op", "at_ms", "epoch", "generation", "degrade_reason", NULL};
+    JValue *input = pick_fields(row, config), *events = jnew(J_ARRAY), *expected = jnew(J_ARRAY);
+    const JValue *steps = jget(row, "steps"), *last = jget(row, "initial");
+    long epoch = 0, generation = 0;
+    *want = jnew(J_OBJECT);
+    jset(*want, "initial", jclone(last));
+    for (size_t i = 0; i < jcount(steps); ++i) {
+        const JValue *step = jat(steps, i), *from = jget(last, "state"), *to = jget(step, "state");
+        int accepted = 1, pinned = 0, changed = from && to && !jequal(from, to);
+        if (!from || !to || (jget(step, "accepted") && !jbool(jget(step, "accepted"), &accepted)) ||
+            (jget(step, "changed") && (!jbool(jget(step, "changed"), &pinned) || pinned != changed)))
+            fail("fsm", "fixture", "invalid transition");
+        if (accepted && jget(step, "epoch") &&
+            (!jint(jget(step, "epoch"), &epoch) || !jint(jget(step, "generation"), &generation)))
+            fail("fsm", "fixture", "invalid signal pair");
+        jpush(events, pick_fields(step, fields));
+        JValue *out = jnew(J_OBJECT);
+        jset(out, "from", jclone(from));
+        jset(out, "state", jclone(to));
+        jset(out, "reason", jget(step, "reason") ? jclone(jget(step, "reason")) : jstring(""));
+        jset(out, "accepted", jbool_value(accepted));
+        jset(out, "changed", jbool_value(changed));
+        jset(out, "epoch", jnumber(epoch));
+        jset(out, "generation", jnumber(generation));
+        jpush(expected, out);
+        last = step;
+    }
+    jset(*want, "steps", expected);
+    jset(input, "steps", events);
+    return input;
+}
+
+static int rtc_frame(const JValue *message, const JValue *row, const JValue *validation) {
+    static const char *const tags[] = {"mouse", "wheel", "key", "text", "cmd", "nav", "reload", "back",
+        "forward", "select_choose", "select_close", "dialog", "resize", "degrade", "heartbeat"};
+    const JValue *payload = jget(row, "payload");
+    const char *kind = jstr(jget(payload, "t"));
+    JValue *encode = operation_request("encode", jclone(message));
+    JValue *encoded = project_case(persona_core_project_preview_rtc, encode);
+    jfree(encode);
+    int valid = 0, ok = jbool(jget(row, "valid"), &valid) && encoded && validation;
+    if (!ok || !valid) {
+        ok = ok && jequal(encoded, validation);
+        jfree(encoded);
+        return ok;
+    }
+    size_t tag = 0;
+    while (tag < sizeof(tags) / sizeof(*tags) && kind && strcmp(kind, tags[tag])) ++tag;
+    Buffer raw = {0};
+    write_canonical(&raw, payload);
+    const char *hex = jstr(jget(encoded, "frame_hex"));
+    char header[13];
+    ok = kind && tag < sizeof(tags) / sizeof(*tags) && !raw.failed && raw.length <= 65536 - 6 &&
+         snprintf(header, sizeof(header), "01%02x%08x", (unsigned)tag + 1, (unsigned)raw.length) == 12 &&
+         hex && strlen(hex) == 12 + 2 * raw.length && !memcmp(hex, header, 12) && jcount(encoded) == 2 &&
+         jget(encoded, "channel") && jequal(jget(encoded, "channel"), jget(row, "channel"));
+    for (size_t i = 0; ok && i < raw.length; ++i) {
+        static const char digits[] = "0123456789abcdef";
+        unsigned char byte = (unsigned char)raw.data[i];
+        ok = hex[12 + 2 * i] == digits[byte >> 4] && hex[13 + 2 * i] == digits[byte & 15];
+    }
+    buf_free(&raw);
+    JValue *decode = operation_request("decode", encoded);
+    JValue *decoded = project_case(persona_core_project_preview_rtc, decode);
+    ok = ok && jcount(decoded) == 1 && jget(decoded, "payload") && jequal(jget(decoded, "payload"), payload);
+    jfree(decoded);
+    jfree(decode);
+    return ok;
+}
+
+static int rtc_case(const char *op, const JValue *row, int first) {
+    JValue *input, *want = NULL;
+    int channel = !strcmp(op, "datachannel");
+    if (!strcmp(op, "signaling")) {
+        input = jclone(jget(row, "payload"));
+    } else if (channel) {
+        const char *const fields[] = {"channel", "payload", NULL};
+        input = pick_fields(row, fields);
+    } else if (!strcmp(op, "fsm")) {
+        input = rtc_timeline(row, &want);
+    } else if (!strcmp(op, "rolling_upgrade")) {
+        const char *const fields[] = {"hub_supports_rtc", "node_capabilities", "signal_route", "signal", NULL};
+        const char *const out[] = {"legacy_preview_route", "negotiated_transport", "fallback", "routed", "http_status", "node_calls", NULL};
+        input = pick_fields(row, fields);
+        want = pick_fields(row, out);
+    } else {
+        const char *const fields[] = {"node_protocol", "node_capabilities", "module_features", NULL};
+        const char *const out[] = {"preview_webrtc", "wire", NULL};
+        input = pick_fields(row, fields);
+        jset(input, "required_feature", jstring("module.screen-share"));
+        want = pick_fields(row, out);
+    }
+    JValue *request = operation_request(op, input);
+    if (first && request) check_snapshot_limits(persona_core_project_preview_rtc, op, request);
+    JValue *result = project_case(persona_core_project_preview_rtc, request);
+    int ok = result && want && jequal(result, want);
+    if (channel || !strcmp(op, "signaling")) {
+        int valid = 0, actual = 0;
+        const char *error = jstr(jget(row, "error")), *reason = jstr(jget(result, "error"));
+        ok = jbool(jget(row, "valid"), &valid) && jbool(jget(result, "valid"), &actual) && valid == actual &&
+            (valid ? jcount(result) == 1 : jcount(result) == 2 && error && *error && reason && strstr(reason, error));
+        if (ok && channel) ok = rtc_frame(jget(request, "input"), row, result);
+    }
+    jfree(request);
+    jfree(result);
+    jfree(want);
+    return ok;
+}
+
+static void settings_extras(const JValue *doc) {
+    const JValue *fingerprint = jget(doc, "fingerprint");
+    JValue *input = jnew(J_OBJECT);
+    jset(input, "schema", jclone(jget(doc, "schema")));
+    jset(input, "keys", jclone(jget(fingerprint, "keys")));
+    JValue *request = operation_request("fingerprint", input);
+    expect_projection(persona_core_project_settings_meta, "settings_meta", "fingerprint", request, jget(fingerprint, "hash"));
+    jfree(request);
+    request = operation_request("legacy_setting", jclone(jget(doc, "legacy_setting")));
+    expect_projection(persona_core_project_settings_meta, "settings_meta", "legacy_setting", request, jget(doc, "legacy_setting"));
+    jfree(request);
+}
+
+/* Use the catalog supplied by the fingerprint fixture, not a copy of the manager registry. */
+static JValue *settings_case(const JValue *doc, const JValue *row, JValue **want) {
+    const JValue *entries = jget(jget(doc, "fingerprint"), "keys");
+    const JValue *drop = jget(row, "drop"), *report = jget(row, "report");
+    int reverse = 0, disabled = 0, legacy = 0;
+    jbool(jget(row, "reverse"), &reverse);
+    jbool(jget(row, "disabled"), &disabled);
+    jbool(jget(row, "legacy"), &legacy);
+    JValue *catalog = jnew(J_OBJECT), *input = jnew(J_OBJECT);
+    jset(catalog, "schema", jclone(jget(doc, "schema")));
+    jset(catalog, "entries", jclone(entries));
+    jset(input, "catalog", catalog);
+    jset(input, "enabled", jbool_value(!disabled));
+    if (!legacy) {
+        JValue *client = jnew(J_OBJECT), *keys = jnew(J_ARRAY);
+        for (size_t i = 0; i < jcount(entries); ++i) {
+            const JValue *entry = jat(entries, i), *key = jget(entry, "key");
+            if (!key) { fail("settings_meta", "fixture", "missing key"); continue; }
+            int skip = 0;
+            for (size_t k = 0; k < jcount(drop); ++k) if (jequal(key, jat(drop, k))) skip = 1;
+            for (size_t k = 0; k < jcount(report); ++k) {
+                const JValue *other = jget(jat(report, k), "key");
+                if (other && jequal(key, other)) skip = 1;
+            }
+            if (!skip) jpush(keys, jclone(entry));
+        }
+        for (size_t k = 0; k < jcount(report); ++k) jpush(keys, jclone(jat(report, k)));
+        if (reverse) for (size_t i = 0; i < jcount(keys) / 2; ++i) {
+            size_t j = jcount(keys) - i - 1;
+            JValue *tmp = jat(keys, i);
+            keys->u.array.items[i] = jat(keys, j);
+            keys->u.array.items[j] = tmp;
+        }
+        jset(client, "schema", jclone(jget(doc, "schema")));
+        jset(client, "keys", keys);
+        jset(input, "client", client);
+    }
+    *want = jget(row, "expected") ? jclone(jget(row, "expected")) : jnew(J_NULL);
+    if (jget(row, "expected")) jset(*want, "catalog_hash", jclone(jget(jget(doc, "fingerprint"), "hash")));
+    return operation_request("compare", input);
+}
+
+static void check_preview_settings_org(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *key, *file; size_t count; Projection project; } suites[] = {
+        {"signaling", "preview-rtc/signaling.json", 16, persona_core_project_preview_rtc},
+        {"fsm", "preview-rtc/fsm-cases.json", 5, persona_core_project_preview_rtc},
+        {"datachannel", "preview-rtc/datachannel.json", 29, persona_core_project_preview_rtc},
+        {"rolling_upgrade", "preview-rtc/rolling-upgrade.json", 4, persona_core_project_preview_rtc},
+        {"machine_projection", "preview-rtc/machine-projection.json", 3, persona_core_project_preview_rtc},
+        {"settings_meta", "settings-meta/cases.json", 8, persona_core_project_settings_meta},
+        {"organization_state", "organization-snapshot/state-mapping.json", 14, persona_core_project_organization_state},
+    };
+    JValue *manifest = load_json(manifest_path);
+    const JValue *rtc = jget(manifest, "preview_rtc");
+    int valid = jcount(manifest) == 3 && jcount(rtc) == 5;
+    for (size_t i = 0; i < sizeof(suites) / sizeof(*suites); ++i)
+        valid = valid && jget(suites[i].project == persona_core_project_preview_rtc ? rtc : manifest, suites[i].key);
+    if (!valid) {
+        fail("preview_settings_org", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    expect_empty(persona_core_project_preview_rtc, "preview_rtc", "duplicate", "{\"operation\":\"signaling\",\"operation\":\"signaling\",\"input\":{}}");
+    expect_empty(persona_core_project_settings_meta, "settings_meta", "duplicate", "{\"operation\":\"fingerprint\",\"input\":{\"schema\":1,\"schema\":1,\"keys\":[]}}");
+    expect_empty(persona_core_project_organization_state, "organization_state", "duplicate", "{\"machine_status\":\"stale\",\"machine_status\":\"available\"}");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *key = suites[s].key;
+        Projection project = suites[s].project;
+        int preview = project == persona_core_project_preview_rtc, settings = project == persona_core_project_settings_meta;
+        const JValue *names = jget(preview ? rtc : manifest, key);
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *rows = jget(doc, "cases");
+        long version, limit;
+        if (!ordered_manifest_matches(rows, names, suites[s].count) ||
+            !jint(jget(doc, settings ? "schema" : "version"), &version) || version != 1 ||
+            (!strcmp(key, "datachannel") && (!jint(jget(doc, "max_message_bytes"), &limit) || limit != 65536))) {
+            fail(key, "manifest", "invalid fixture version, limit or ordered cases");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(key, "manifest", rows, names);
+        if (settings) settings_extras(doc);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i);
+            int ok;
+            if (preview) {
+                ok = rtc_case(key, row, !i);
+            } else {
+                JValue *want = NULL, *request;
+                if (settings) request = settings_case(doc, row, &want);
+                else { request = jclone(jget(row, "input")); want = jclone(jget(row, "expected")); }
+                if (!i && request) check_snapshot_limits(project, key, request);
+                JValue *actual = project_case(project, request);
+                ok = actual && want && jequal(actual, want);
+                jfree(request);
+                jfree(want);
+                jfree(actual);
+            }
+            if (ok) ++matched;
+            else fail(key, jstr(jat(names, i)), "projection or frame differs");
+        }
+        if (matched != suites[s].count) fail(key, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu results, order and boundary refusals verified\n", key, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 37) {
+    if (argc != 38) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -5304,7 +5540,8 @@ int main(int argc, char **argv) {
                         "<to-do writes, comments and map tiles manifest> <screen tier manifest> "
                         "<meeting and capability manifest> "
                         "<alignment, highlights and push manifest> <lookup, background and presets manifest> "
-                        "<handoff manifest> <half-close, handoff and plan manifest> <task review manifest>\n");
+                        "<handoff manifest> <half-close, handoff and plan manifest> <task review manifest> "
+                        "<preview, settings and organization manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -5402,6 +5639,7 @@ int main(int argc, char **argv) {
     check_handoff(argv[1], argv[34]);
     check_halfclose_handoff_plan(argv[1], argv[35]);
     check_task_review(argv[1], argv[36]);
+    check_preview_settings_org(argv[1], argv[37]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

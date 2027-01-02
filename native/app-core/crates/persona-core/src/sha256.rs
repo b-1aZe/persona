@@ -58,7 +58,7 @@ pub(super) fn cache_tag(bytes: Vec<u8>) -> String {
     format!("{:08x}{:04x}", state[0], state[1] >> 16)
 }
 
-#[cfg(feature = "task-review-replay")]
+#[cfg(any(feature = "task-review-replay", feature = "preview-settings-org"))]
 pub(super) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(64);
@@ -82,7 +82,7 @@ fn standard_short_and_two_block_versions() {
         ),
     ] {
         assert_eq!(cache_tag(input.as_bytes().to_vec()), &expected[..12]);
-        #[cfg(feature = "task-review-replay")]
+        #[cfg(any(feature = "task-review-replay", feature = "preview-settings-org"))]
         assert_eq!(hex(input.as_bytes()), expected);
     }
 }
