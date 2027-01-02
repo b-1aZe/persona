@@ -694,7 +694,8 @@ func missedRuns(runs []ScheduleRun, since time.Time, hidden map[string]struct{})
 		if _, moduleTask := hidden[r.RefID]; moduleTask {
 			continue
 		}
-		if r.Phase.Unresolved() || r.At.Before(since) || (r.Status != RunFailed && r.Status != RunSkipped) || r.Manual || r.ConditionSkipped || r.OwnerSkipped || r.BackoffSkipped {
+		miss := r.Status == RunFailed || (r.Status == RunSkipped && !r.Ended)
+		if !miss || r.Phase.Unresolved() || r.At.Before(since) || r.Manual || r.ConditionSkipped || r.OwnerSkipped || r.BackoffSkipped {
 			continue
 		}
 		recovered := false
