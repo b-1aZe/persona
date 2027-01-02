@@ -23,10 +23,10 @@ import (
 // historyRequest is what the list and the export share: a full-access caller, the store and the status filter. It has
 // answered the request when ok is false.
 func (c *Component) historyRequest(w http.ResponseWriter, r *http.Request) (st captureswire.Reader, f captureswire.Filter, ok bool) {
-	if !c.host.UserOnly(w, r) {
+	if !c.userOnly(w, r) {
 		return nil, f, false
 	}
-	st, ok = c.host.Store().(captureswire.Reader)
+	st, ok = c.hostStore().(captureswire.Reader)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, errors.New("capture store unavailable"))
 		return nil, f, false

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/captures"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -97,34 +96,6 @@ func (h *Host) Categories() captureshost.CategoryStore {
 
 // Models adapts the concrete models component to the seam's narrow port.
 func (h *Host) Models() captureshost.ModelPort { return modelPort{models: h.core.Models()} }
-
-// ReadHost is the Core read plane's narrow captures.Host over the same seam host.
-type ReadHost struct{ h *Host }
-
-var _ captures.Host = ReadHost{}
-
-// NewRead makes the read-plane host.
-func NewRead(c Core) ReadHost { return ReadHost{h: New(c)} }
-
-func (r ReadHost) Store() platform.Store { return r.h.core.Store() }
-func (r ReadHost) Logf(format string, args ...any) {
-	r.h.core.Logf(format, args...)
-}
-func (r ReadHost) Lang(ctx context.Context) i18n.Lang { return r.h.core.Lang(ctx) }
-func (r ReadHost) Location(ctx context.Context) *time.Location {
-	return r.h.core.Location(ctx)
-}
-func (r ReadHost) Handle(pattern string, fn http.HandlerFunc) { r.h.core.Handle(pattern, fn) }
-func (r ReadHost) NormalCategories(cats []string) ([]string, bool) {
-	return r.h.core.NormalCategories(cats)
-}
-func (r ReadHost) UserOnly(w http.ResponseWriter, rq *http.Request) bool {
-	return r.h.core.UserOnly(w, rq)
-}
-func (r ReadHost) Track(ctx context.Context, slug string) (captures.Track, bool) {
-	t, ok := r.h.core.Track(ctx, slug)
-	return t, ok
-}
 
 type categoryBridge struct{ st infotag.CategoryStore }
 

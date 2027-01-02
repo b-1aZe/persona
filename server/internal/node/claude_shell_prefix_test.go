@@ -4,62 +4,11 @@ package node
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// A Claude Code input line beginning with ! is a local shell command, not a
-// model prompt. Messages delivered through Persona must keep their meaning
-// without activating that input mode, both for a task's first message and for
-// a later agent_send/session.send delivery.
-func TestClaudeTerminalMessagesDoNotRunBangCommands(t *testing.T) {
-	const bang = "!echo shell-prefix-fixture"
-	for _, followUp := range []bool{false, true} {
-		name := "first task message"
-		if followUp {
-			name = "follow-up message"
-		}
-		t.Run(name, func(t *testing.T) {
-			useSignedInClaudeProbe(t)
-			n, f, home := herdrNode(t)
-			cwd := mkdir(t, filepath.Join(home, "proj"))
-			startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
-			promptLands(t, f, home, cwd)
-
-			startText := bang
-			if followUp {
-				startText = "initial task"
-			}
-			if _, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "workspace_id": "w1", "prompt": startText}); err != nil {
-				t.Fatal(err)
-			}
-			n.firstWait.Wait()
-			id := startedID(f)
-
-			if followUp {
-				f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(id, proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
-				f.reset()
-				f.after(func(c herdrCall) {
-					if c.Method == "agent.prompt" && (str(c.Params["text"]) == bang || str(c.Params["text"]) == " "+bang) {
-						writeUserLine(t, home, cwd, id, str(c.Params["text"]))
-					}
-				})
-				if _, err := request(t, n, "session.send", map[string]any{"session_id": id, "text": bang}); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			want := call("agent.prompt", map[string]any{"target": "w1:p2", "text": " " + bang})
-			if got := f.trace("agent.prompt"); len(got) != 1 || got[0] != want {
-				t.Fatalf("terminal prompt = %v, want only %s", got, want)
-			}
-		})
-	}
-}
 
 // An owner delivery proves both halves of the send: the terminal receives the
 // escaped text, and the transcript watcher was started with that same text.

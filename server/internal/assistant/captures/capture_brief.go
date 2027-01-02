@@ -22,20 +22,20 @@ const captureBriefRows = 5
 // BriefLines are the briefing's quick-capture lines in l, for a run whose window began at since; none when there is
 // nothing to say (or no store keeps captures).
 func (c *Component) BriefLines(ctx context.Context, l i18n.Lang, since time.Time) []string {
-	st, ok := c.host.Store().(captureswire.Reader)
+	st, ok := c.hostStore().(captureswire.Reader)
 	if !ok {
 		return nil
 	}
 	waiting, err := st.Captures(ctx, captureswire.Filter{Statuses: []assistantwire.CaptureStatus{
 		assistantwire.CaptureNew, assistantwire.CaptureSorted, assistantwire.CaptureFailed}, Limit: captureListMax})
 	if err != nil {
-		c.host.Logf("captures: briefing: %v", err)
+		c.hostLogf("captures: briefing: %v", err)
 		return nil
 	}
 	filed, err := st.Captures(ctx, captureswire.Filter{Statuses: []assistantwire.CaptureStatus{assistantwire.CaptureFiled},
 		UpdatedSince: since, Limit: captureListMax})
 	if err != nil {
-		c.host.Logf("captures: briefing: %v", err)
+		c.hostLogf("captures: briefing: %v", err)
 		return nil
 	}
 	var lines []string
@@ -60,7 +60,7 @@ func (c *Component) BriefLines(ctx context.Context, l i18n.Lang, since time.Time
 		var to assistantwire.CaptureFiledTo
 		_ = json.Unmarshal(row.FiledTo, &to)
 		slug, title := to.Track, ""
-		if e, ok := c.host.Track(ctx, to.Track); ok {
+		if e, ok := c.track(ctx, to.Track); ok {
 			slug, title = e.Slug(), e.Title()
 		}
 		lines = append(lines, capturetext.Line(l, row, sorted, slug, title, cc))

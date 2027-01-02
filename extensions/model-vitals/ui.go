@@ -25,6 +25,7 @@ type uiStrings struct {
 	visibleLabel     string
 	visibleEstLabel  string
 	activeMeanLabel  string
+	estTPOTLabel     string
 	estTPSLabel      string
 	ttftLabel        string
 	multiToolLabel   string
@@ -54,12 +55,13 @@ var uiLocaleStrings = map[string]uiStrings{
 		visibleLabel:     "Visible proxy",
 		visibleEstLabel:  "Visible est.",
 		activeMeanLabel:  "Active mean",
+		estTPOTLabel:     "Est. TPOT",
 		estTPSLabel:      "Est. TPS",
-		ttftLabel:        "Turn TTFT",
+		ttftLabel:        "TTFT",
 		multiToolLabel:   "Multi-tool",
 		perToolStepLabel: "Tools/step",
 		callsLabel:       "Calls",
-		footnote:         "— indicates no available sample. Visible proxy reflects thinking text markers, text-estimated token means, and thinking durations separately from API-counted reasoning tokens; multi-tool steps do not imply overlapping execution.",
+		footnote:         "— indicates no available sample. Est. TPOT (~ms/tok = 1000 / TPS) and Est. TPS reflect total step elapsed time including queueing and setup. Visible proxy reflects thinking text markers, text-estimated token means, and thinking durations separately from API-counted reasoning tokens; multi-tool steps do not imply overlapping execution.",
 		trendLine:        "Vs yesterday: steps {steps} · TTFT {ttft} · est. TPS {tps}",
 		trendNoBaseline:  "Vs yesterday: no earlier baseline recorded yet.",
 		cardEmpty:        "Select computers in extension settings to compare local model speed, reasoning, and tool behavior.",
@@ -81,12 +83,13 @@ var uiLocaleStrings = map[string]uiStrings{
 		visibleLabel:     "可见思考",
 		visibleEstLabel:  "可见估算",
 		activeMeanLabel:  "触发均值",
+		estTPOTLabel:     "估算 TPOT",
 		estTPSLabel:      "估算 TPS",
-		ttftLabel:        "轮次 TTFT",
+		ttftLabel:        "TTFT",
 		multiToolLabel:   "多工具步",
 		perToolStepLabel: "每工具步",
 		callsLabel:       "调用",
-		footnote:         "— 表示暂无可用样本。可见思考及其估算 token 与思考耗时仅来自日志可见思考文本与耗时字段，与 API 思考计数严格分层不混算；多工具步不代表执行时间真正重叠。",
+		footnote:         "— 表示暂无可用样本。估算 TPOT（~ms/tok = 1000 / TPS）与估算 TPS 均按整步耗时计算，含排队与准备开销。可见思考及其估算 token 与思考耗时仅来自日志可见思考文本与耗时字段，与 API 思考计数严格分层不混算；多工具步不代表执行时间真正重叠。",
 		trendLine:        "对比昨日：步数 {steps} · TTFT {ttft} · 估算 TPS {tps}",
 		trendNoBaseline:  "对比昨日：暂无更早基线数据。",
 		cardEmpty:        "请在扩展设置中选择电脑，以对比本机模型的响应速度、思考和工具行为。",
@@ -108,12 +111,13 @@ var uiLocaleStrings = map[string]uiStrings{
 		visibleLabel:     "可視推論",
 		visibleEstLabel:  "可視推定",
 		activeMeanLabel:  "発動平均",
+		estTPOTLabel:     "推定TPOT",
 		estTPSLabel:      "推定TPS",
-		ttftLabel:        "ターンTTFT",
+		ttftLabel:        "TTFT",
 		multiToolLabel:   "複数ツール",
 		perToolStepLabel: "ツール/ステップ",
 		callsLabel:       "呼び出し",
-		footnote:         "—はサンプルなしを示します。可視推論とその推定トークン数・思考時間はAPI計測値と分けて集計し、複数ツールステップは並列実行の重複を意味しません。",
+		footnote:         "—はサンプルなしを示します。推定TPOT（~ms/tok=1000/TPS）と推定TPSはステップ全体の経過時間から算出しています。可視推論とその推定トークン数・思考時間はAPI計測値と分けて集計し、複数ツールステップは並列実行の重複を意味しません。",
 		trendLine:        "昨日比：ステップ{steps}・TTFT{ttft}・推定TPS{tps}",
 		trendNoBaseline:  "昨日比：比較できる過去データがまだありません。",
 		cardEmpty:        "拡張機能の設定でコンピューターを選択すると、ローカルモデルの速度・推論・ツール挙動を比較できます。",
@@ -144,6 +148,18 @@ func ratioText(num, den float64, unit string) string {
 		return "—"
 	}
 	return fmt.Sprintf("%.1f%s", num/den, unit)
+}
+
+func formatTPOT(ms, tokens int64, unitSpace string) string {
+	if ms <= 0 || tokens <= 0 {
+		return "—"
+	}
+	v := float64(ms) / float64(tokens)
+	unit := unitSpace + "ms/tok"
+	if v >= 100 {
+		return fmt.Sprintf("~%.0f%s", math.Round(v), unit)
+	}
+	return fmt.Sprintf("~%.1f%s", v, unit)
 }
 
 func formatDeltaPct(cur, prev float64) string {
@@ -293,13 +309,22 @@ func (a *app) renderSummary(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 			}
 			meanValue = strings.Join(parts, "/")
 		}
+		tpotValue := "—"
+		tpsValue := "—"
+		if c.EstimateN > 0 && c.EstimateMs > 0 {
+			if c.EstimateTokens > 0 {
+				tpotValue = formatTPOT(c.EstimateMs, c.EstimateTokens, str.unitSpace)
+			}
+			tpsValue = ratioText(float64(c.EstimateTokens)*1000, float64(c.EstimateMs), str.unitSpace+"tok/s")
+		}
 		add(fmt.Sprintf(
-			"%s · %d%s%s\n%s · %s · %s\n%s · %s · %s · %s",
+			"%s · %d%s%s\n%s · %s · %s · %s\n%s · %s · %s · %s",
 			k, c.Steps, sep, str.stepsUnit,
+			field(str.ttftLabel, ratioText(float64(c.TTFTMs)/1000, float64(c.TTFTN), secUnit)),
+			field(str.estTPOTLabel, tpotValue),
+			field(str.estTPSLabel, tpsValue),
 			field(triggerLabel, triggerValue),
 			field(meanLabel, meanValue),
-			field(str.estTPSLabel, ratioText(float64(c.EstimateTokens)*1000, float64(c.EstimateMs), "")),
-			field(str.ttftLabel, ratioText(float64(c.TTFTMs)/1000, float64(c.TTFTN), secUnit)),
 			field(str.multiToolLabel, ratioText(100*float64(c.Multi), float64(c.ToolSteps), "%")),
 			field(str.perToolStepLabel, ratioText(float64(c.Tools), float64(c.ToolSteps), "")),
 			field(str.callsLabel, strconv.FormatInt(c.Tools, 10)),

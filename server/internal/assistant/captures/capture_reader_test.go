@@ -68,8 +68,7 @@ func (st *readerOnlyStore) RemoveInfoCategories(context.Context, string, string,
 	panic("the reader-only store never removes categories")
 }
 
-// readerOnlyHost is a Host over the reader-only store: full-access for the GET handler, the manager's category
-// normalizer and one registered track for the briefing's track title.
+// readerOnlyHost is a Host over the reader-only store.
 type readerOnlyHost struct {
 	sortHost
 	st *readerOnlyStore
@@ -77,13 +76,13 @@ type readerOnlyHost struct {
 
 func (h readerOnlyHost) Store() platform.Store { return h.st }
 
-func (h readerOnlyHost) UserOnly(http.ResponseWriter, *http.Request) bool { return true }
-
-func (h readerOnlyHost) Track(_ context.Context, slug string) (Track, bool) {
-	if slug != "qa-plain" {
-		return nil, false
+func newReaderOnlyComponent(h Host, opts ...Option) *Component {
+	base := []Option{
+		WithTrack(testTrack),
+		WithNormalCategories(testNormalCategories),
+		WithUserOnly(testAllowUserOnly),
 	}
-	return titledTrack{slugTrack{slug: slug}, "QA plain"}, true
+	return New(h, append(base, opts...)...)
 }
 
 // The guard fake really is writer-free: it satisfies captureswire.Reader but not captureswire.Writer, so the tests
@@ -113,7 +112,7 @@ func TestReaderOnlyListProjection(t *testing.T) {
 		"cap_plain": {{Category: infotag.NoneTagged}},
 		"cap_money": {{Category: "finance"}},
 	}}
-	s := New(readerOnlyHost{st: st})
+	s := newReaderOnlyComponent(readerOnlyHost{st: st})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/captures", nil)
@@ -167,7 +166,7 @@ func TestReaderOnlyBriefLinesRedaction(t *testing.T) {
 	t.Run("category capture is one capture", func(t *testing.T) {
 		st := &readerOnlyStore{caps: []captureswire.Capture{filed("cap_money", "Budget")},
 			tags: map[string][]db.InfoCategory{"cap_money": {{Category: "finance"}}}}
-		lines := New(readerOnlyHost{st: st}).BriefLines(ctx, i18n.En, since)
+		lines := newReaderOnlyComponent(readerOnlyHost{st: st}).BriefLines(ctx, i18n.En, since)
 		want := []string{"1 capture"}
 		if !slices.Equal(lines, want) {
 			t.Fatalf("category brief lines = %q, want %q", lines, want)
@@ -176,7 +175,7 @@ func TestReaderOnlyBriefLinesRedaction(t *testing.T) {
 
 	t.Run("untagged capture is one capture", func(t *testing.T) {
 		st := &readerOnlyStore{caps: []captureswire.Capture{filed("cap_untagged", "Mystery")}}
-		lines := New(readerOnlyHost{st: st}).BriefLines(ctx, i18n.En, since)
+		lines := newReaderOnlyComponent(readerOnlyHost{st: st}).BriefLines(ctx, i18n.En, since)
 		want := []string{"1 capture"}
 		if !slices.Equal(lines, want) {
 			t.Fatalf("untagged brief lines = %q, want %q", lines, want)
@@ -192,7 +191,7 @@ func TestReaderOnlyBriefLinesRedaction(t *testing.T) {
 			"cap_plain": {{Category: infotag.NoneTagged}},
 			"cap_money": {{Category: "finance"}},
 		}}
-		lines := New(readerOnlyHost{st: st}).BriefLines(ctx, i18n.En, since)
+		lines := newReaderOnlyComponent(readerOnlyHost{st: st}).BriefLines(ctx, i18n.En, since)
 		want := []string{
 			i18n.T(i18n.En, "assistant-captures.filed", i18n.Args{"track": "QA plain", "title": "Reading list"}),
 			i18n.T(i18n.En, "assistant-captures.count", i18n.Args{"count": 2}),

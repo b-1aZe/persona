@@ -422,17 +422,6 @@ func (f *fakeClaudeIn) requests() []map[string]any {
 	return slices.Clone(f.controls)
 }
 
-func writeFakeClaudeTranscript(t *testing.T, n *Node, id string) {
-	t.Helper()
-	dir := filepath.Join(n.home, ".claude", "projects", "-assistant")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // fakeClaudeHome puts a fake claude on PATH, run through the interactive zsh the assistant starts in.
 func fakeClaudeHome(t *testing.T, script string) {
 	t.Helper()
@@ -516,19 +505,6 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 	t.Cleanup(func() {
 		claudeManagedSettingsFiles, secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = managed, managedPaths, managedDirs
 	})
-}
-
-func hookCommands(t *testing.T, s map[string]any, event string) []string {
-	t.Helper()
-	hooks, _ := s["hooks"].(map[string]any)
-	list, _ := hooks[event].([]any)
-	var out []string
-	for _, m := range list {
-		for _, h := range m.(map[string]any)["hooks"].([]any) {
-			out = append(out, h.(map[string]any)["command"].(string))
-		}
-	}
-	return out
 }
 
 // claudeComesUp lists the claude a start types into pane w1:p1 as the session it starts (--session-id or --resume),
@@ -738,18 +714,6 @@ func (f *cliFixture) session(t *testing.T, id string) proto.Session {
 	}
 	t.Fatalf("no session %s", id)
 	return proto.Session{}
-}
-
-func newInstructionNode(t *testing.T) *Node {
-	t.Helper()
-	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
-	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
-	n, _ := testNode(t)
-	n.dir, n.bin, n.logger = t.TempDir(), "/opt/example/personad", log.New(io.Discard, "", 0)
-	if err := os.MkdirAll(n.dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return n
 }
 
 func interjectLog(t *testing.T) string {
